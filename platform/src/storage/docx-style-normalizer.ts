@@ -147,7 +147,9 @@ export function normalizeDocxStyles(buffer: Buffer): Buffer {
     // entries cannot be read back ("No descriptor present"). Clear the flag so the
     // output matches what adm-zip actually writes.
     for (const entry of zip.getEntries()) {
-      entry.header.flags_desc = false;
+      // Bit 3 (0x08) is the data-descriptor flag. Cleared via `flags` because the
+      // @types/adm-zip typings do not declare the `flags_desc` setter.
+      entry.header.flags = entry.header.flags & ~0x08;
     }
 
     const out = zip.toBuffer();
