@@ -1,0 +1,89 @@
+#cloud-config
+# Euronodes proxy box (nginx + certbot). Rendered by tools/render-cloud-init.py.
+package_update: true
+packages:
+  - nginx
+  - certbot
+  - python3-certbot-nginx
+  - ufw
+
+write_files:
+  # Assigns the static VLAN address to the physical NIC that is not the default-route NIC.
+  # Safe to re-run. If the VLAN is attached after first boot, run it by hand.
+  - path: /usr/local/sbin/eo-vlan-up
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      set -eu
+      IP="$1"; PREFIX="$2"
+      wan4=$(ip -4 route show default | awk '{print $5; exit}')
+      wan6=$(ip -6 route show default | awk '{print $5; exit}')
+      nic=""
+      for p in /sys/class/net/*; do
+        n=$(basename "$p")
+        [ -e "$p/device" ] || continue
+        [ "$n" = "$wan4" ] && continue
+        [ "$n" = "$wan6" ] && continue
+        nic="$n"; break
+      done
+      if [ -z "$nic" ]; then echo "No VLAN NIC found yet. Attach the VLAN, then run: eo-vlan-up $IP $PREFIX"; exit 1; fi
+      cat > /etc/netplan/60-eo-vlan.yaml <<EOF
+      network:
+        version: 2
+        ethernets:
+          $nic:
+            dhcp4: false
+            dhcp6: false
+            addresses: ["$IP/$PREFIX"]
+      EOF
+      chmod 600 /etc/netplan/60-eo-vlan.yaml
+      netplan apply
+      echo "VLAN $nic configured as $IP/$PREFIX"
+
+  - path: /etc/nginx/sites-available/eo.conf
+    content: |
+      upstream app_backends {
+          ip_hash;
+          server ${app_a_ip}:80;
+          server ${app_b_ip}:80;
+      }
+
+      server {
+          listen 80;
+          listen [::]:80;
+          server_name ${domain};
+
+          location / {
+              proxy_pass http://app_backends;
+              proxy_set_header Host $http_host;
+              proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+              proxy_set_header X-Real-IP $remote_addr;
+              proxy_set_header X-Forwarded-Proto $scheme;
+              proxy_http_version 1.1;
+              proxy_set_header Upgrade $http_upgrade;
+              proxy_set_header Connection "upgrade";
+              proxy_connect_timeout 5s;
+              proxy_read_timeout 300s;
+              client_max_body_size 10m;
+          }
+      }
+
+runcmd:
+  # Private network
+  - /usr/local/sbin/eo-vlan-up ${vlan_ip} ${vlan_prefix} || true
+
+  # Firewall (public web and SSH only)
+  - ufw default deny incoming
+  - ufw default allow outgoing
+  - ufw allow 22/tcp
+  - ufw allow 80/tcp
+  - ufw allow 443/tcp
+  - ufw --force enable
+
+  # nginx
+  - rm -f /etc/nginx/sites-enabled/default
+  - ln -sf /etc/nginx/sites-available/eo.conf /etc/nginx/sites-enabled/eo.conf
+  - nginx -t && systemctl reload nginx
+
+  # TLS. This fails until DNS for the domain points at this box. Re-run the same command after the DNS change.
+  - certbot --nginx -d ${domain} --non-interactive --agree-tos -m admin@eurobureau.eu || true

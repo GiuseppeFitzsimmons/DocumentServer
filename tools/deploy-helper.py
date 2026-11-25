@@ -21,22 +21,22 @@ ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07|\x1b[()][A-
 
 ENVIRONMENTS = {
     "dev-proxy": {
-        "host": "167.233.233.123",
+        "host": "149.245.209.171",
         "user": "root",
         "label": "Dev Proxy",
     },
     "dev-app-a": {
-        "host": "128.140.88.63",
+        "host": "149.245.209.169",
         "user": "root",
         "label": "Dev App A",
     },
     "dev-app-b": {
-        "host": "178.105.119.64",
+        "host": "149.245.209.167",
         "user": "root",
         "label": "Dev App B",
     },
     "dev-db": {
-        "host": "167.233.233.99",
+        "host": "149.245.209.168",
         "user": "root",
         "label": "Dev DB",
     },
@@ -74,7 +74,7 @@ MULTI_SERVER = {
         },
         "compose_file": "docker-compose.multi.yml",
         "nginx_upstream": "app_backends",
-        "nginx_conf": "/etc/nginx/sites-available/dev.conf",
+        "nginx_conf": "/etc/nginx/sites-available/eo.conf",
         "tfvars": "infra/dev/terraform.tfvars",
     },
     "prod": {
@@ -157,7 +157,7 @@ ACTIONS = {
         "targets": ["dev-proxy"],
         "special": "proxy_update",
         "nginx_conf": "deploy/nginx/nginx-proxy-dev.conf",
-        "nginx_dest": "/etc/nginx/sites-available/dev.conf",
+        "nginx_dest": "/etc/nginx/sites-available/eo.conf",
         "certbot_domain": "dev.eurobureau.eu",
     },
     "Database Shell": {

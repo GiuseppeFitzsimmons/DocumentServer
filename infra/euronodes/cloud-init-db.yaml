@@ -1,0 +1,105 @@
+#cloud-config
+# Euronodes db box (Postgres 16 + Redis + scheduled jobs). Rendered by tools/render-cloud-init.py.
+package_update: true
+packages:
+  - postgresql-16
+  - postgresql-client-16
+  - redis-server
+  - ufw
+  - git
+
+write_files:
+  # Assigns the static VLAN address to the physical NIC that is not the default-route NIC.
+  # Safe to re-run. If the VLAN is attached after first boot, run it by hand.
+  - path: /usr/local/sbin/eo-vlan-up
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      set -eu
+      IP="$1"; PREFIX="$2"
+      wan4=$(ip -4 route show default | awk '{print $5; exit}')
+      wan6=$(ip -6 route show default | awk '{print $5; exit}')
+      nic=""
+      for p in /sys/class/net/*; do
+        n=$(basename "$p")
+        [ -e "$p/device" ] || continue
+        [ "$n" = "$wan4" ] && continue
+        [ "$n" = "$wan6" ] && continue
+        nic="$n"; break
+      done
+      if [ -z "$nic" ]; then echo "No VLAN NIC found yet. Attach the VLAN, then run: eo-vlan-up $IP $PREFIX"; exit 1; fi
+      cat > /etc/netplan/60-eo-vlan.yaml <<EOF
+      network:
+        version: 2
+        ethernets:
+          $nic:
+            dhcp4: false
+            dhcp6: false
+            addresses: ["$IP/$PREFIX"]
+      EOF
+      chmod 600 /etc/netplan/60-eo-vlan.yaml
+      netplan apply
+      echo "VLAN $nic configured as $IP/$PREFIX"
+
+runcmd:
+  # Private network
+  - /usr/local/sbin/eo-vlan-up ${vlan_ip} ${vlan_prefix} || true
+
+  # Firewall (default deny; Postgres and Redis only from the VLAN)
+  - ufw default deny incoming
+  - ufw default allow outgoing
+  - ufw allow 22/tcp
+  - ufw allow from ${vlan_cidr} to any port 5432 proto tcp
+  - ufw allow from ${vlan_cidr} to any port 6379 proto tcp
+  - ufw --force enable
+
+  # Postgres: listen on all interfaces, accept only the VLAN (and localhost) via pg_hba
+  - systemctl start postgresql@16-main || true
+  - sed -i "s/#listen_addresses = 'localhost'/listen_addresses = '*'/" /etc/postgresql/16/main/postgresql.conf
+  - echo "host all all ${vlan_cidr} md5" >> /etc/postgresql/16/main/pg_hba.conf
+  - systemctl restart postgresql@16-main
+  - sudo -u postgres psql -c "CREATE USER portal WITH PASSWORD '${db_password}';" || true
+  - sudo -u postgres psql -c "CREATE DATABASE portal OWNER portal;" || true
+
+  # Redis: listen on all interfaces; ufw above restricts it to the VLAN
+  - sed -i 's/^bind 127.0.0.1.*/bind 0.0.0.0/' /etc/redis/redis.conf
+  - sed -i 's/^protected-mode yes/protected-mode no/' /etc/redis/redis.conf
+  - systemctl restart redis-server
+  - systemctl enable redis-server
+  - systemctl enable postgresql
+
+  # Node.js for scheduled jobs (nightly backup, disposable email refresh)
+  - curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+  - apt-get -o DPkg::Lock::Timeout=3600 install -y nodejs git
+
+  # Clone repo and build platform
+  - mkdir -p /opt/euro-office
+  - git clone ${repo_url} /opt/euro-office/repo
+  - cd /opt/euro-office/repo/platform && npm install && npm run build
+
+  # Environment for jobs (DB is localhost, S3/SMTP credentials needed)
+  - |
+    cat > /opt/euro-office/jobs.env << 'ENVEOF'
+    DATABASE_URL=postgres://portal:${db_password}@localhost:5432/portal
+    REDIS_URL=redis://localhost:6379
+    STORAGE_BACKEND=s3
+    OVH_S3_ENDPOINT=${s3_endpoint}
+    OVH_S3_BUCKET=${s3_bucket}
+    OVH_S3_ACCESS_KEY=${s3_access_key}
+    OVH_S3_SECRET_KEY=${s3_secret_key}
+    OVH_S3_REGION=${s3_region}
+    SMTP_HOST=${smtp_host}
+    SMTP_PORT=${smtp_port}
+    SMTP_USER=${smtp_user}
+    SMTP_PASS=${smtp_pass}
+    MAIL_DOMAIN=eurobureau.eu
+    DS_JWT_SECRET=${jwt_secret}
+    DS_URL=https://${domain}
+    PLATFORM_BASE_URL=https://${domain}
+    SESSION_SECRET=${session_secret}
+    ENVEOF
+    chmod 600 /opt/euro-office/jobs.env
+
+  # Nightly backup email cron (00:05 UTC daily)
+  - echo '5 0 * * * root cd /opt/euro-office/repo/platform && env $(cat /opt/euro-office/jobs.env | xargs) node dist/jobs/nightly-backup.js >> /var/log/nightly-backup.log 2>&1' > /etc/cron.d/euro-office-nightly-backup
+  - chmod 644 /etc/cron.d/euro-office-nightly-backup

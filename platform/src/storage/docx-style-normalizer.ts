@@ -140,7 +140,23 @@ export function normalizeDocxStyles(buffer: Buffer): Buffer {
 
   try {
     zip.updateFile('word/styles.xml', Buffer.from(xml, 'utf-8'));
+
+    // Zips written by streaming producers (e.g. Google Docs) mark entries with the
+    // data-descriptor flag (bit 3), meaning CRC and sizes follow the data. adm-zip
+    // rewrites entries without a descriptor but keeps the flag, producing a zip whose
+    // entries cannot be read back ("No descriptor present"). Clear the flag so the
+    // output matches what adm-zip actually writes.
+    for (const entry of zip.getEntries()) {
+      entry.header.flags_desc = false;
+    }
+
     const out = zip.toBuffer();
+
+    // Safety net: never hand back a zip we cannot read ourselves.
+    for (const entry of new AdmZip(out).getEntries()) {
+      if (!entry.isDirectory) entry.getData();
+    }
+
     console.log(
       `[docx-style-normalizer] Injected <w:qFormat/> into ${count} built-in paragraph style(s)`
     );

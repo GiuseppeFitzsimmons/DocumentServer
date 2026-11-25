@@ -621,6 +621,11 @@ body.auth-page {
 
 .placeholder-label { font-size: 14px; color: #666; }
 
+/* Recently added: same card, but live rather than dimmed */
+.placeholder-card--live { opacity: 1; cursor: default; }
+.placeholder-card--live .placeholder-label { color: #333; }
+.placeholder-badge--new { background: #e6f4ea; color: #1e7e34; }
+
 /* Empty State */
 .empty-state {
   text-align: center;

@@ -17,3 +17,5 @@ tools/.venv
 */__pycache__
 # Playwright editor-test harness (local tooling; bundled Chromium + node_modules)
 /.pw-scratch/
+# Rendered cloud-init files contain secrets
+infra/euronodes/rendered/

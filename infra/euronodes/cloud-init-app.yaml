@@ -1,0 +1,112 @@
+#cloud-config
+# Euronodes app box (portal + DocumentServer via docker compose). Rendered by tools/render-cloud-init.py.
+package_update: true
+packages:
+  - ca-certificates
+  - curl
+  - git
+  - ufw
+
+write_files:
+  # Assigns the static VLAN address to the physical NIC that is not the default-route NIC.
+  # Safe to re-run. If the VLAN is attached after first boot, run it by hand.
+  - path: /usr/local/sbin/eo-vlan-up
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      set -eu
+      IP="$1"; PREFIX="$2"
+      wan4=$(ip -4 route show default | awk '{print $5; exit}')
+      wan6=$(ip -6 route show default | awk '{print $5; exit}')
+      nic=""
+      for p in /sys/class/net/*; do
+        n=$(basename "$p")
+        [ -e "$p/device" ] || continue
+        [ "$n" = "$wan4" ] && continue
+        [ "$n" = "$wan6" ] && continue
+        nic="$n"; break
+      done
+      if [ -z "$nic" ]; then echo "No VLAN NIC found yet. Attach the VLAN, then run: eo-vlan-up $IP $PREFIX"; exit 1; fi
+      cat > /etc/netplan/60-eo-vlan.yaml <<EOF
+      network:
+        version: 2
+        ethernets:
+          $nic:
+            dhcp4: false
+            dhcp6: false
+            addresses: ["$IP/$PREFIX"]
+      EOF
+      chmod 600 /etc/netplan/60-eo-vlan.yaml
+      netplan apply
+      echo "VLAN $nic configured as $IP/$PREFIX"
+
+  - path: /opt/euro-office/deploy/.env
+    permissions: '0600'
+    content: |
+      JWT_SECRET=${jwt_secret}
+      DB_PASSWORD=${db_password}
+      SESSION_SECRET=${session_secret}
+      DATABASE_URL=postgres://portal:${db_password}@${db_host}:5432/portal
+      REDIS_URL=redis://${redis_host}:6379
+      DS_URL=https://${domain}
+      PLATFORM_BASE_URL=https://${domain}
+      PUBLIC_BASE_URL=https://${domain}
+      STORAGE_BACKEND=s3
+      OVH_S3_ENDPOINT=${s3_endpoint}
+      OVH_S3_BUCKET=${s3_bucket}
+      OVH_S3_ACCESS_KEY=${s3_access_key}
+      OVH_S3_SECRET_KEY=${s3_secret_key}
+      OVH_S3_REGION=${s3_region}
+      SMTP_HOST=${smtp_host}
+      SMTP_PORT=${smtp_port}
+      SMTP_USER=${smtp_user}
+      SMTP_PASS=${smtp_pass}
+      PAYHIP_API_KEY=${payhip_api_key}
+      PAYHIP_STORAGE_PRODUCTS=${payhip_storage_products}
+      MAIL_DOMAIN=eurobureau.eu
+      NODE_ENV=production
+
+runcmd:
+  # Private network
+  - /usr/local/sbin/eo-vlan-up ${vlan_ip} ${vlan_prefix} || true
+
+  # Firewall. NOTE: Docker-published ports bypass ufw, so also restrict port 80 in the Euronodes panel firewall.
+  - ufw default deny incoming
+  - ufw default allow outgoing
+  - ufw allow 22/tcp
+  - ufw allow from ${vlan_cidr} to any port 80 proto tcp
+  - ufw --force enable
+
+  # Install Docker from the official repo (Ubuntu 24.04 lacks docker-compose-plugin in default repos)
+  - install -m 0755 -d /etc/apt/keyrings
+  - curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+  - chmod a+r /etc/apt/keyrings/docker.asc
+  - echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo $VERSION_CODENAME) stable" > /etc/apt/sources.list.d/docker.list
+  - apt-get -o DPkg::Lock::Timeout=3600 update
+  - apt-get -o DPkg::Lock::Timeout=3600 install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
+  - systemctl enable docker
+  - systemctl start docker
+
+  # Clone the repo
+  - mkdir -p /opt/euro-office
+  - git clone ${repo_url} /opt/euro-office/repo
+  - cd /opt/euro-office/repo && git submodule update --init fonts
+  - cp /opt/euro-office/deploy/.env /opt/euro-office/repo/deploy/.env
+
+  # The repo ships a 3-line stub for the disposable-email blocklist. Fetch the real list before the
+  # portal starts (|| true: keep booting if GitHub is unreachable; the weekly cron retries).
+  - bash /opt/euro-office/repo/deploy/scripts/refresh-disposable-emails.sh || true
+
+  # Wait up to 7 minutes for the db box (create it first), then start the stack
+  - for i in $(seq 1 90); do timeout 5 bash -c "echo > /dev/tcp/${db_host}/5432" 2>/dev/null && break; sleep 5; done
+  - cd /opt/euro-office/repo/deploy && docker compose -f docker-compose.multi.yml up -d --build
+  - cd /opt/euro-office/repo/deploy && docker compose -f docker-compose.multi.yml exec -T portal node dist/db/migrate.js || true
+
+  # Nightly backup email cron (runs at 00:05 UTC daily)
+  - echo '5 0 * * * root cd /opt/euro-office/repo/deploy && docker compose -f docker-compose.multi.yml exec -T portal node dist/jobs/nightly-backup.js >> /var/log/euro-office-nightly-backup.log 2>&1' > /etc/cron.d/euro-office-nightly-backup
+  - chmod 644 /etc/cron.d/euro-office-nightly-backup
+
+  # Weekly disposable email refresh (Sunday 04:30 UTC). Restarts the portal afterwards because the
+  # script replaces the file atomically, which a single-file bind mount does not pick up.
+  - echo '30 4 * * 0 root /opt/euro-office/repo/deploy/scripts/refresh-disposable-emails.sh >> /var/log/disposable-emails-refresh.log 2>&1 && cd /opt/euro-office/repo/deploy && docker compose -f docker-compose.multi.yml restart portal >> /var/log/disposable-emails-refresh.log 2>&1' > /etc/cron.d/euro-office-disposable-refresh
+  - chmod 644 /etc/cron.d/euro-office-disposable-refresh
