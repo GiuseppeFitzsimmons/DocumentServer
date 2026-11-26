@@ -16,36 +16,14 @@
  */
 
 import { Router } from 'express';
-import jwt from 'jsonwebtoken';
-import { config } from '../config.js';
 import { pool } from '../db/pool.js';
 import { getDocumentsToForceSave, getActiveDocuments } from './active-documents.js';
+import { dsCommand as sharedDsCommand } from './command-service.js';
 
 export const forceSaveRouter = Router();
 
-const DS_COMMAND_URL = (() => {
-  if (config.DS_INTERNAL_URL) return `${config.DS_INTERNAL_URL}/coauthoring/CommandService.ashx`;
-  return 'http://documentserver:8000/coauthoring/CommandService.ashx';
-})();
-
 async function dsCommand(payload: Record<string, unknown>): Promise<any> {
-  const token = jwt.sign(payload, config.DS_JWT_SECRET, { expiresIn: '1m' });
-  console.log(`[forcesave] DS command:`, JSON.stringify(payload));
-  const response = await fetch(DS_COMMAND_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${token}`,
-    },
-    body: JSON.stringify({ ...payload, token }),
-  });
-  const text = await response.text();
-  console.log(`[forcesave] DS raw response (${response.status}):`, text);
-  try {
-    return JSON.parse(text);
-  } catch {
-    return { error: -1, raw: text };
-  }
+  return sharedDsCommand(payload, 'forcesave');
 }
 
 // DS forcesave error codes that are non-fatal:

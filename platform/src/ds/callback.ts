@@ -6,7 +6,7 @@ import * as storage from '../storage/s3.js';
 import * as metadata from '../storage/metadata.js';
 import * as versionRepo from '../versions/repository.js';
 import { checkQuota } from '../storage/quota.js';
-import { markDocumentClosed } from './active-documents.js';
+import { markDocumentClosed, isDocumentKeyRetired } from './active-documents.js';
 import { notifySaveComplete } from './save-events.js';
 import path from 'path';
 
@@ -172,6 +172,19 @@ callbackRouter.post('/', async (req, res) => {
     if (!file) {
       console.error('Callback for non-existent file', { fileId });
       res.json({ error: 1 });
+      return;
+    }
+
+    // The session this save belongs to was retired because the file's content
+    // was replaced outside the editor (version restore). Writing it would undo
+    // that. Acknowledge with error 0 so DS stops retrying, and write nothing.
+    if (payload.key && (await isDocumentKeyRetired(payload.key))) {
+      console.warn('Ignoring save for retired session key', {
+        fileId,
+        key: payload.key,
+        status: payload.status,
+      });
+      res.json({ error: 0 });
       return;
     }
 

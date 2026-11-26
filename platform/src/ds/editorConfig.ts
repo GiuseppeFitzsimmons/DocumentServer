@@ -16,6 +16,8 @@ export interface EditorConfigParams {
   sharingSettings?: SharingSettingsEntry[];
   isOwner?: boolean;
   hasVersions?: boolean;
+  /** Key of the open co-editing session. Omit to derive it from updated_at. */
+  documentKey?: string;
 }
 
 export function buildEditorConfig(params: EditorConfigParams): object {
@@ -33,7 +35,7 @@ export function buildEditorConfig(params: EditorConfigParams): object {
     ? file.name.split('.').pop()!
     : '';
 
-  const documentKey = `${file.id}_${file.updatedAt.getTime()}`;
+  const documentKey = params.documentKey ?? `${file.id}_${file.updatedAt.getTime()}`;
 
   const documentType = getDocumentType(fileExtension);
 

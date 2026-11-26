@@ -1,4 +1,7 @@
 import { Router } from 'express';
+import { markDocumentClosed, getActiveDocumentKey, retireDocumentKey } from '../ds/active-documents.js';
+import { dsCommand } from '../ds/command-service.js';
+import { waitForSave } from '../ds/save-events.js';
 import jwt from 'jsonwebtoken';
 import { config } from '../config.js';
 import { requireAuth } from '../auth/middleware.js';
@@ -233,7 +236,8 @@ versionRouter.post('/:fileId/versions/:ver/restore', requireAuth, async (req, re
 
     const file = access.file;
 
-    // Copy archived version content to current file key (no new version created)
+    // Read the version to restore first. The force-save below archives a new
+    // version, and pruning to MAX_VERSIONS_PER_FILE could otherwise delete this one.
     const versionStream = await storage.download(version.s3Key);
     const versionChunks: Buffer[] = [];
     for await (const chunk of versionStream) {
@@ -241,10 +245,55 @@ versionRouter.post('/:fileId/versions/:ver/restore', requireAuth, async (req, re
     }
     const versionContent = Buffer.concat(versionChunks);
 
+    // If the document is open for editing, end that session before replacing the
+    // content, so neither the session's editors nor DocumentServer's closing save
+    // can overwrite the restore:
+    //   1. force-save, so the session's latest edits become a version (not lost)
+    //   2. retire its key, so any later save callback for it is ignored
+    //   3. drop it, so its editors lose editing rights (they see a disconnect and
+    //      reload into the restored content)
+    //   4. forget it, so the next editor load gets a fresh key
+    const sessionKey = await getActiveDocumentKey(file.id).catch(() => null);
+    if (sessionKey) {
+      try {
+        const saved = waitForSave(file.id, 10000);
+        const fs = await dsCommand({ c: 'forcesave', key: sessionKey, userdata: 'restore' }, 'restore');
+        if (fs?.error === 0) {
+          if (!(await saved)) {
+            console.warn('[versions] Pre-restore force-save not confirmed within 10s', { fileId: file.id });
+          }
+        }
+      } catch (err) {
+        console.error('[versions] Pre-restore force-save failed, continuing', { fileId: file.id, err });
+      }
+
+      await retireDocumentKey(sessionKey);
+
+      try {
+        const drop = await dsCommand({ c: 'drop', key: sessionKey }, 'restore');
+        if (drop?.error !== 0 && drop?.error !== 1) {
+          console.warn('[versions] DS drop returned an error', { fileId: file.id, drop });
+        }
+      } catch (err) {
+        console.error('[versions] DS drop failed, continuing', { fileId: file.id, err });
+      }
+
+      await markDocumentClosed(file.id).catch((err) =>
+        console.error('[versions] Failed to clear active session before restore:', err)
+      );
+    }
+
+    // Copy archived version content to current file key (no new version created)
     await storage.upload(file.s3Key, versionContent, file.mimeType);
     await metadata.updateFile(file.id, { sizeBytes: versionContent.length });
 
-    res.json({ success: true });
+    // Clear again in case someone opened the editor while we were working: their
+    // key was derived from the old content.
+    await markDocumentClosed(file.id).catch((err) =>
+      console.error('[versions] Failed to clear active session after restore:', err)
+    );
+
+    res.json({ success: true, droppedSession: !!sessionKey });
   } catch (err) {
     console.error('Version restore error:', err);
     res.status(500).json({ error: 'Internal server error' });

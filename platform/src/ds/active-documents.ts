@@ -1,20 +1,33 @@
 /**
- * Tracks which documents currently have active editing sessions.
+ * Tracks which documents currently have an open editing session, and the
+ * DocumentServer key that session uses.
  *
- * Uses Redis to maintain a set of active document keys. The platform records
- * when a document is opened (editor page load) and removes it when the DS
- * callback reports the document was closed (status 4) or saved-and-closed (status 2).
+ * DocumentServer identifies a co-editing session by `document.key`: everyone with
+ * the same key edits together; a different key opens a separate copy. ONLYOFFICE's
+ * contract is that the key stays the same for the whole session (including
+ * force-saves, callback status 6) and changes only once the session ends (status 2
+ * "saved and closed" or status 4 "closed without changes").
  *
- * For blue-green deploy forcesave, this gives us a reliable list of documents
- * that need to be force-saved before killing the server — independent of DS's
- * unreliable `info` command.
+ * The DB-derived key `${fileId}_${updated_at}` changes on every save, including
+ * force-saves, so the editor page must reuse the key of a session that is already
+ * open instead of rebuilding it. That key lives here.
+ *
+ * Storage: one Redis string per file, `active_doc:<fileId>` -> documentKey, with a
+ * 24 h TTL (DocumentServer's own `files` expiry is 86400 s). The TTL cleans up
+ * sessions whose closing callback never arrived (DS crash, container restart).
+ * The TTL is refreshed each time someone opens the document.
+ *
+ * Also used by the deploy force-save flow to list open documents.
  */
 
 import Redis from 'ioredis';
 import { config } from '../config.js';
 import { pool } from '../db/pool.js';
 
-const ACTIVE_DOCS_KEY = 'active_documents';
+const KEY_PREFIX = 'active_doc:';
+/** Legacy single hash used before per-file keys. Still read (and cleaned) so open sessions survive the upgrade. */
+const LEGACY_HASH = 'active_documents';
+export const ACTIVE_DOC_TTL_SECONDS = 24 * 60 * 60;
 
 let redis: Redis | null = null;
 
@@ -25,43 +38,105 @@ function getRedis(): Redis {
   return redis;
 }
 
-/**
- * Record that a document is being actively edited.
- * Call this when the editor page is loaded.
- */
-export async function markDocumentOpen(fileId: string, documentKey: string): Promise<void> {
-  const r = getRedis();
-  // Store as hash: fileId -> documentKey
-  await r.hset(ACTIVE_DOCS_KEY, fileId, documentKey);
+function redisKey(fileId: string): string {
+  return `${KEY_PREFIX}${fileId}`;
 }
 
 /**
- * Record that a document is no longer being actively edited.
- * Call this from the DS callback when status indicates closure (status 2 or 4).
+ * Return the key of the editing session already open for this file, or record
+ * `candidateKey` as the session key if none is open. Atomic (SET NX), so two users
+ * opening at the same moment always end up with the same key. Refreshes the TTL.
+ */
+export async function getOrCreateDocumentKey(fileId: string, candidateKey: string): Promise<string> {
+  const r = getRedis();
+  const k = redisKey(fileId);
+
+  // A session tracked in the pre-upgrade hash keeps its key.
+  const legacy = await r.hget(LEGACY_HASH, fileId);
+  if (legacy) {
+    await r.set(k, legacy, 'EX', ACTIVE_DOC_TTL_SECONDS, 'NX');
+    await r.hdel(LEGACY_HASH, fileId);
+  }
+
+  const created = await r.set(k, candidateKey, 'EX', ACTIVE_DOC_TTL_SECONDS, 'NX');
+  if (created === 'OK') return candidateKey;
+
+  const existing = await r.get(k);
+  if (existing) {
+    await r.expire(k, ACTIVE_DOC_TTL_SECONDS);
+    return existing;
+  }
+  // Expired between the two calls: claim it again.
+  await r.set(k, candidateKey, 'EX', ACTIVE_DOC_TTL_SECONDS);
+  return candidateKey;
+}
+
+/**
+ * Record that a document is being actively edited with the given key.
+ * Prefer getOrCreateDocumentKey on editor open; this overwrites any existing key.
+ */
+export async function markDocumentOpen(fileId: string, documentKey: string): Promise<void> {
+  await getRedis().set(redisKey(fileId), documentKey, 'EX', ACTIVE_DOC_TTL_SECONDS);
+}
+
+/**
+ * The session for this file has ended (callback status 2 or 4), or its content was
+ * replaced outside the editor (version restore). The next open gets a fresh key.
  */
 export async function markDocumentClosed(fileId: string): Promise<void> {
   const r = getRedis();
-  await r.hdel(ACTIVE_DOCS_KEY, fileId);
+  await r.del(redisKey(fileId));
+  await r.hdel(LEGACY_HASH, fileId);
 }
 
-/**
- * Get the active document key for a specific file (if currently open).
- * Returns null if the file isn't tracked as active.
- */
+// --- Retired session keys ---------------------------------------------------
+// A session whose file content was replaced outside the editor (version restore)
+// is "retired": DocumentServer may still deliver a late save callback for it
+// (the final status-2 save once its editors are dropped), and that save must not
+// overwrite the replaced content. 1 h comfortably covers DS's close-save delay.
+const RETIRED_PREFIX = 'retired_doc_key:';
+export const RETIRED_KEY_TTL_SECONDS = 60 * 60;
+
+/** Mark a session key as retired: callbacks carrying it will be ignored. */
+export async function retireDocumentKey(documentKey: string): Promise<void> {
+  await getRedis().set(`${RETIRED_PREFIX}${documentKey}`, '1', 'EX', RETIRED_KEY_TTL_SECONDS);
+}
+
+/** Whether a callback's key belongs to a retired session. */
+export async function isDocumentKeyRetired(documentKey: string): Promise<boolean> {
+  return (await getRedis().exists(`${RETIRED_PREFIX}${documentKey}`)) === 1;
+}
+
+/** Key of the open session for this file, or null if none is open. */
 export async function getActiveDocumentKey(fileId: string): Promise<string | null> {
   const r = getRedis();
-  const key = await r.hget(ACTIVE_DOCS_KEY, fileId);
+  const key = (await r.get(redisKey(fileId))) || (await r.hget(LEGACY_HASH, fileId));
   return key || null;
 }
 
-/**
- * Get all currently active document keys from Redis tracking.
- * Returns an array of { fileId, documentKey } objects.
- */
+/** All open sessions as { fileId, documentKey }. Uses SCAN, never KEYS. */
 export async function getActiveDocuments(): Promise<Array<{ fileId: string; documentKey: string }>> {
   const r = getRedis();
-  const all = await r.hgetall(ACTIVE_DOCS_KEY);
-  return Object.entries(all).map(([fileId, documentKey]) => ({ fileId, documentKey }));
+  const found = new Map<string, string>();
+
+  // Pre-upgrade entries first; per-file keys override them.
+  const legacy = await r.hgetall(LEGACY_HASH);
+  for (const [fileId, documentKey] of Object.entries(legacy)) found.set(fileId, documentKey);
+
+  let cursor = '0';
+  do {
+    const [next, keys] = await r.scan(cursor, 'MATCH', `${KEY_PREFIX}*`, 'COUNT', 200);
+    cursor = next;
+    if (keys.length) {
+      const values = await r.mget(...keys);
+      keys.forEach((k, i) => {
+        const v = values[i];
+        if (v) found.set(k.slice(KEY_PREFIX.length), v);
+      });
+    }
+  } while (cursor !== '0');
+
+  return Array.from(found, ([fileId, documentKey]) => ({ fileId, documentKey }));
 }
 
 /**

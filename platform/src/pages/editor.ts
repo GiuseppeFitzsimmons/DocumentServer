@@ -7,7 +7,23 @@ import { getShare, listSharesForFile, type SharePermissions } from '../sharing/s
 import { pool } from '../db/pool.js';
 import { getLatestVersionNumber } from '../versions/repository.js';
 import { config } from '../config.js';
-import { markDocumentOpen } from '../ds/active-documents.js';
+import { getOrCreateDocumentKey } from '../ds/active-documents.js';
+
+/**
+ * Key for this file's co-editing session. Everyone who opens the file while a
+ * session is open gets that session's key; DocumentServer treats a different key
+ * as a separate copy, and our key formula changes on every save (including
+ * force-saves). Falls back to the formula if Redis is unavailable.
+ */
+async function sessionKeyFor(file: { id: string; updatedAt: Date }): Promise<string> {
+  const candidate = `${file.id}_${file.updatedAt.getTime()}`;
+  try {
+    return await getOrCreateDocumentKey(file.id, candidate);
+  } catch (err) {
+    console.error('[editor] Failed to resolve session key, using DB-derived key:', err);
+    return candidate;
+  }
+}
 
 export function summarizePermissions(p: SharePermissions): string {
   if (p.edit && p.download && p.print && p.copy && p.comment && p.review && p.chat && p.fillForms) {
@@ -73,6 +89,7 @@ editorRouter.get('/editor/:fileId', requireAuth, async (req, res) => {
 
       const hasVersions = (await getLatestVersionNumber(fileId)) > 0;
 
+      const documentKey = await sessionKeyFor(file);
       const editorConfig = buildEditorConfig({
         file,
         user: { id: userId, name: displayName },
@@ -80,13 +97,8 @@ editorRouter.get('/editor/:fileId', requireAuth, async (req, res) => {
         sharingSettings,
         isOwner,
         hasVersions,
+        documentKey,
       });
-
-      // Track this document as actively open for forcesave
-      const documentKey = `${file.id}_${file.updatedAt.getTime()}`;
-      markDocumentOpen(fileId, documentKey).catch((err) =>
-        console.error('[editor] Failed to mark document open:', err)
-      );
 
       res.render('editor', {
         title: file.name,
@@ -103,19 +115,15 @@ editorRouter.get('/editor/:fileId', requireAuth, async (req, res) => {
     // Owner path: full permissions
     const hasVersions = (await getLatestVersionNumber(fileId)) > 0;
 
+    const documentKey = await sessionKeyFor(file);
     const editorConfig = buildEditorConfig({
       file,
       user: { id: userId, name: displayName },
       sharingSettings,
       isOwner,
       hasVersions,
+      documentKey,
     });
-
-    // Track this document as actively open for forcesave
-    const documentKey = `${file.id}_${file.updatedAt.getTime()}`;
-    markDocumentOpen(fileId, documentKey).catch((err) =>
-      console.error('[editor] Failed to mark document open:', err)
-    );
 
     res.render('editor', {
       title: file.name,
