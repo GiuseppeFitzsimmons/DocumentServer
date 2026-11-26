@@ -35,6 +35,7 @@ export async function getAccountUsage(userId: string): Promise<QuotaInfo> {
     `SELECT
        u.plan AS plan,
        u.referral_bonus_bytes AS bonus_bytes,
+       u.alli_bonus_bytes AS alli_bytes,
        u.storage_limit_override AS override_bytes,
        COALESCE((SELECT SUM(f.size_bytes) FROM files f WHERE f.user_id = u.id), 0)::bigint AS files_total
      FROM users u
@@ -49,7 +50,7 @@ export async function getAccountUsage(userId: string): Promise<QuotaInfo> {
   // Effective limit resolution:
   //   1. storage_limit_override (per-account hard cap, e.g. test accounts)
   //   2. otherwise DERIVED: plan base (10 MB free / 100 MB storage_100) plus
-  //      any permanent referral bonus. Keeping plan and referral credit in
+  //      any permanent referral bonus and /alli bonus. Keeping plan and referral credit in
   //      separate columns and summing here means Payhip plan changes and
   //      referral bonuses never clobber one another.
   let limitBytes: number;
@@ -58,7 +59,10 @@ export async function getAccountUsage(userId: string): Promise<QuotaInfo> {
   } else if (rows[0].override_bytes != null) {
     limitBytes = Number(rows[0].override_bytes);
   } else {
-    limitBytes = planBaseBytes(rows[0].plan) + Number(rows[0].bonus_bytes ?? 0);
+    limitBytes =
+      planBaseBytes(rows[0].plan) +
+      Number(rows[0].bonus_bytes ?? 0) +
+      Number(rows[0].alli_bytes ?? 0);
   }
 
   const percentage = limitBytes > 0 ? usedBytes / limitBytes : 1;

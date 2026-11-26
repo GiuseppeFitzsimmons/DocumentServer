@@ -21,7 +21,7 @@ export async function applyPlanByEmail(email: string, planKey: string) {
   const { rows } = await pool.query(
     `UPDATE users
        SET plan = $1,
-           storage_limit_bytes = $2,
+           storage_limit_bytes = $2 + COALESCE(referral_bonus_bytes, 0) + COALESCE(alli_bonus_bytes, 0),
            updated_at = NOW()
      WHERE email = $3
      RETURNING email, plan, storage_limit_bytes`,

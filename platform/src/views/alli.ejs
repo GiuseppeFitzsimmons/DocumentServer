@@ -1,0 +1,32 @@
+<meta name="robots" content="noindex, nofollow" />
+<h1>Create your account</h1>
+<% if (error) { %>
+  <div class="error"><%= error %></div>
+<% } %>
+<% if (success) { %>
+  <div class="success"><%= success %></div>
+<% } else { %>
+<p style="font-size:14px;color:#555;margin:0 0 20px;line-height:1.6;">Enter your details and we'll email you a temporary password to sign in with.</p>
+<form method="POST" action="/alli">
+  <div class="form-group">
+    <label for="displayName">Name</label>
+    <input type="text" id="displayName" name="displayName" required autofocus
+      value="<%= (typeof values !== 'undefined' && values.displayName) ? values.displayName : '' %>" />
+  </div>
+  <div class="form-group">
+    <label for="email">Email</label>
+    <input type="email" id="email" name="email" required
+      value="<%= (typeof values !== 'undefined' && values.email) ? values.email : '' %>" />
+  </div>
+  <div class="form-group form-check">
+    <label class="checkbox-label">
+      <input type="checkbox" id="agreeTerms" name="agreeTerms" value="yes" required />
+      <span>I agree to the <a href="/terms" target="_blank" rel="noopener">Terms &amp; Conditions</a>.</span>
+    </label>
+  </div>
+  <button type="submit" class="btn">Create account</button>
+</form>
+<% } %>
+<div class="link">
+  <a href="/login">Already have an account? Sign in</a>
+</div>

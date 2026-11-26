@@ -11,6 +11,7 @@ Output goes to infra/euronodes/rendered/<env>/ which is gitignored, because the
 rendered files contain secrets. Paste the file contents into the "user data" /
 cloud-init field when creating the VPS. Nothing is printed except file paths.
 """
+import base64
 import os
 import re
 import sys
@@ -38,6 +39,11 @@ ROLE_TEMPLATE = {
     "app-a": "cloud-init-app.yaml",
     "app-b": "cloud-init-app.yaml",
     "proxy": "cloud-init-proxy.yaml",
+}
+
+# (env, role) -> template override, for roles that differ per environment.
+ENV_TEMPLATE_OVERRIDES = {
+    ("prod", "proxy"): "cloud-init-proxy-prod.yaml",
 }
 
 SECRET_KEYS = {"jwt_secret", "db_password", "session_secret", "s3_access_key", "s3_secret_key",
@@ -87,6 +93,10 @@ def build_vars(env, role):
         "app_a_ip": cfg["app-a"],
         "app_b_ip": cfg["app-b"],
     }
+    # Inlined so the proxy needs no repo checkout. Only used by templates that reference it.
+    refresh_script = os.path.join(ROOT, "deploy", "scripts", "refresh-cidrs-nginx.sh")
+    with open(refresh_script, "rb") as fh:
+        v["refresh_cidrs_b64"] = base64.b64encode(fh.read()).decode()
     for key in ("jwt_secret", "db_password", "session_secret"):
         if not v[key]:
             sys.exit(f"{key} is empty in infra/{env}/terraform.tfvars")
@@ -120,9 +130,10 @@ def main():
     for role in roles:
         if role not in ROLE_TEMPLATE:
             sys.exit(f"Unknown role {role}. Choose from {list(ROLE_TEMPLATE)}")
-        with open(os.path.join(TEMPLATES, ROLE_TEMPLATE[role])) as fh:
+        template = ENV_TEMPLATE_OVERRIDES.get((env, role), ROLE_TEMPLATE[role])
+        with open(os.path.join(TEMPLATES, template)) as fh:
             text = fh.read()
-        rendered = render(text, build_vars(env, role), ROLE_TEMPLATE[role])
+        rendered = render(text, build_vars(env, role), template)
         dest = os.path.join(out_dir, f"{env}-{role}.yaml")
         with open(dest, "w") as fh:
             fh.write(rendered)

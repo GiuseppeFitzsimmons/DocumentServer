@@ -37,14 +37,15 @@ export async function syncPlans(email?: string): Promise<void> {
   //   - a subscription still within its paid period (current_period_end > now),
   //     whether active or canceled — a canceled sub keeps its remaining period.
   // Only touches users on free/storage_100 so manual plans are left alone.
-  // storage_limit_bytes is kept as a derived cache (plan base + referral bonus);
+  // storage_limit_bytes is kept as a derived cache (plan base + referral + /alli bonuses);
   // quota.ts derives the effective limit the same way.
   await pool.query(
     `UPDATE users u
         SET plan = x.new_plan,
             storage_limit_bytes =
               (CASE WHEN x.new_plan = $1 THEN $2::bigint ELSE $3::bigint END)
-              + COALESCE(u.referral_bonus_bytes, 0),
+              + COALESCE(u.referral_bonus_bytes, 0)
+              + COALESCE(u.alli_bonus_bytes, 0),
             updated_at = NOW()
        FROM (
          SELECT u2.id,

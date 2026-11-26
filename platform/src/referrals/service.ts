@@ -105,7 +105,8 @@ async function creditOnce(userId: string): Promise<void> {
         SET referral_bonus_bytes = $2::bigint,
             storage_limit_bytes =
               (CASE WHEN plan = 'storage_100'
-                    THEN $3::bigint ELSE $4::bigint END) + $2::bigint,
+                    THEN $3::bigint ELSE $4::bigint END) + $2::bigint
+              + COALESCE(alli_bonus_bytes, 0),
             updated_at = NOW()
       WHERE id = $1 AND COALESCE(referral_bonus_bytes, 0) = 0`,
     [userId, REFERRAL_BONUS_BYTES, planBaseBytes('storage_100'), planBaseBytes('free')]

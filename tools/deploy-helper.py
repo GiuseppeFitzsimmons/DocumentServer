@@ -41,22 +41,22 @@ ENVIRONMENTS = {
         "label": "Dev DB",
     },
     "prod-proxy": {
-        "host": "188.245.126.65",
+        "host": "149.245.209.187",
         "user": "root",
         "label": "Prod Proxy",
     },
     "prod-app-a": {
-        "host": "138.201.244.235",
+        "host": "149.245.209.185",
         "user": "root",
         "label": "Prod App A",
     },
     "prod-app-b": {
-        "host": "167.233.236.127",
+        "host": "149.245.209.186",
         "user": "root",
         "label": "Prod App B",
     },
     "prod-db": {
-        "host": "162.55.44.102",
+        "host": "149.245.209.184",
         "user": "root",
         "label": "Prod DB",
     },
@@ -1036,6 +1036,38 @@ class DeployHelper:
         finally:
             self._set_running(False)
 
+    def _run_upgrade_commands(self, client, commands):
+        """Run upgrade commands in order and stop at the first failure.
+        Returns the failing command string, or None if all succeeded (or the run was cancelled)."""
+        for cmd in commands:
+            if not self.running:
+                return None
+            self._log_cmd(cmd)
+            stdin, stdout, stderr = client.exec_command(cmd)
+            for line in iter(stdout.readline, ""):
+                if not self.running:
+                    break
+                self._log_stream(line)
+            exit_code = stdout.channel.recv_exit_status()
+            if exit_code != 0:
+                self._log(f"  ✗ Command failed (code {exit_code}): {cmd[:100]}\n", "error")
+                return cmd
+        return None
+
+    def _prune_images(self, env):
+        """Drop unused images once a box has a verified-good stack. Never fatal."""
+        try:
+            client = self._get_ssh_client(env)
+            cmd = "docker image prune -a -f"
+            self._log_cmd(cmd)
+            stdin, stdout, stderr = client.exec_command(cmd)
+            for line in iter(stdout.readline, ""):
+                self._log_stream(line)
+            stdout.channel.recv_exit_status()
+            client.close()
+        except Exception as e:
+            self._log(f"  (image prune skipped: {e})\n", "info")
+
     def _run_bluegreen_deploy(self, environment, no_cache=False):
         """
         Blue-green deploy:
@@ -1160,10 +1192,6 @@ class DeployHelper:
                 # survive a new image digest (the exact failure we hit: new
                 # image on GHCR, box kept serving the old container).
                 f"cd /opt/euro-office/repo/deploy && docker compose -f {compose_file} up -d --force-recreate documentserver",
-                # After the new stack is up, the previous DS image is no longer
-                # referenced — reclaim it + any now-unused layers so the box
-                # doesn't creep toward full across deploys.
-                "docker image prune -a -f",
                 # Always force-recreate nginx so it re-resolves the portal/
                 # documentserver container IPs. Docker reuses freed IPs on
                 # recreate, and nginx caches upstream IPs at startup — if nginx
@@ -1175,19 +1203,14 @@ class DeployHelper:
                 # and as a guaranteed reset.
                 f"cd /opt/euro-office/repo/deploy && docker compose -f {compose_file} up -d --force-recreate nginx",
             ]
-            for cmd in commands:
-                if not self.running:
-                    break
-                self._log_cmd(cmd)
-                stdin, stdout, stderr = client.exec_command(cmd)
-                for line in iter(stdout.readline, ""):
-                    if not self.running:
-                        break
-                    self._log_stream(line)
-                exit_code = stdout.channel.recv_exit_status()
-                if exit_code != 0:
-                    self._log(f"  ✗ Command failed (code {exit_code})\n", "error")
+            failed_cmd = self._run_upgrade_commands(client, commands)
             client.close()
+            if failed_cmd:
+                self._log(
+                    f"  ✗ Upgrade of {idle_env['label']} failed. Stopping before any traffic change; "
+                    f"{active_env['label']} (active) is untouched.\n", "error")
+                self._set_status("Failed - idle upgrade error", "red")
+                return
             self._log(f"  ✓ {idle_env['label']} upgraded\n", "success")
 
             if not self.running:
@@ -1217,6 +1240,39 @@ class DeployHelper:
                 self._set_status("Failed - idle server unhealthy", "red")
                 return
             self._log("  ✓ Health check passed\n", "success")
+
+            # Step 2a: The portal must be healthy too. The DS check above says nothing
+            # about the portal, and users are flipped onto this box next.
+            self._log(f"\n→ Waiting for portal health on {idle_env['label']}...\n", "info")
+            portal_ok = False
+            for attempt in range(30):
+                if not self.running:
+                    return
+                time.sleep(2)
+                try:
+                    client = self._get_ssh_client(idle_env)
+                    stdin, stdout, stderr = client.exec_command(
+                        f"cd /opt/euro-office/repo/deploy && "
+                        f"docker compose -f {compose_file} exec -T portal "
+                        f"node -e \"fetch('http://localhost:3000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""
+                    )
+                    exit_code = stdout.channel.recv_exit_status()
+                    client.close()
+                    if exit_code == 0:
+                        portal_ok = True
+                        break
+                except Exception:
+                    pass
+            if not portal_ok:
+                self._log("  ✗ Portal health check failed after 60s! Not flipping traffic.\n", "error")
+                self._set_status("Failed - portal unhealthy", "red")
+                return
+            self._log("  ✓ Portal healthy\n", "success")
+
+            # Only now that the new stack is confirmed healthy is it safe to drop old
+            # images. Pruning earlier meant a failed build also deleted the last
+            # working image.
+            self._prune_images(idle_env)
 
             if not self.running:
                 return
@@ -1331,19 +1387,15 @@ class DeployHelper:
             # Step 5: Upgrade the former-active (now idle) server
             self._log(f"\n→ Upgrading {active_env['label']} (now idle)...\n", "info")
             client = self._get_ssh_client(active_env)
-            for cmd in commands:
-                if not self.running:
-                    break
-                self._log_cmd(cmd)
-                stdin, stdout, stderr = client.exec_command(cmd)
-                for line in iter(stdout.readline, ""):
-                    if not self.running:
-                        break
-                    self._log_stream(line)
-                exit_code = stdout.channel.recv_exit_status()
-                if exit_code != 0:
-                    self._log(f"  ✗ Command failed (code {exit_code})\n", "error")
+            failed_cmd = self._run_upgrade_commands(client, commands)
             client.close()
+            if failed_cmd:
+                self._log(
+                    f"  ✗ Upgrade of {active_env['label']} failed. Traffic is already on "
+                    f"{idle_env['label']} and unaffected; {active_env['label']} needs a re-deploy.\n", "error")
+                self._set_status("Failed - second box upgrade error", "red")
+                return
+            self._prune_images(active_env)
             self._log(f"  ✓ {active_env['label']} upgraded (remains idle until next deploy)\n", "success")
 
             self._log(f"\n✓ Blue-green deploy complete!\n", "success")

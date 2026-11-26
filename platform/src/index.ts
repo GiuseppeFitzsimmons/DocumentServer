@@ -28,6 +28,7 @@ import { homeRouter } from './pages/home.js';
 import { contentRouter } from './content/routes.js';
 import { payhipRouter, startMembershipSweep } from './membership/payhip.js';
 import { referralRouter } from './referrals/routes.js';
+import { alliRouter } from './auth/alli-routes.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -91,6 +92,9 @@ app.use('/auth', authLimiter, authRouter);
 
 // Page routes (login, register, logout — public)
 app.use(pageRouter);
+
+// Unlisted sign-up page that skips manual approval (not linked anywhere)
+app.use(alliRouter);
 
 // Payhip purchase webhook (signature-authenticated, no session)
 app.use('/api/webhooks/payhip', payhipRouter);

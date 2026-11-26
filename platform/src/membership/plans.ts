@@ -29,6 +29,10 @@ export function planBaseBytes(key: string | null | undefined): number {
 // Permanent storage credit granted to each side of a successful referral.
 export const REFERRAL_BONUS_BYTES = 10 * MB;
 
+// Permanent storage credit for accounts created through the unlisted /alli page.
+// Stacks with the referral bonus and with a paid plan.
+export const ALLI_BONUS_BYTES = 10 * MB;
+
 export function planKeys(): string[] {
   return Object.keys(PLANS);
 }

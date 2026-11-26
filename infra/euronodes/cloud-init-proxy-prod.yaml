@@ -1,0 +1,120 @@
+#cloud-config
+# Euronodes PROD proxy box (nginx + certbot + geo-blocking). Rendered by tools/render-cloud-init.py.
+# Differs from the dev proxy: geo whitelist (default-deny), www -> apex redirect, and the nginx
+# file is named eurobureau.conf because tools/deploy-helper.py edits that path when flipping traffic.
+package_update: true
+packages:
+  - nginx
+  - certbot
+  - python3-certbot-nginx
+  - ufw
+
+write_files:
+  # Assigns the static VLAN address to the physical NIC that is not the default-route NIC.
+  # Safe to re-run. If the VLAN is attached after first boot, run it by hand.
+  - path: /usr/local/sbin/eo-vlan-up
+    permissions: '0755'
+    content: |
+      #!/bin/bash
+      set -eu
+      IP="$1"; PREFIX="$2"
+      wan4=$(ip -4 route show default | awk '{print $5; exit}')
+      wan6=$(ip -6 route show default | awk '{print $5; exit}')
+      nic=""
+      for p in /sys/class/net/*; do
+        n=$(basename "$p")
+        [ -e "$p/device" ] || continue
+        [ "$n" = "$wan4" ] && continue
+        [ "$n" = "$wan6" ] && continue
+        nic="$n"; break
+      done
+      if [ -z "$nic" ]; then echo "No VLAN NIC found yet. Attach the VLAN, then run: eo-vlan-up $IP $PREFIX"; exit 1; fi
+      cat > /etc/netplan/60-eo-vlan.yaml <<EOF
+      network:
+        version: 2
+        ethernets:
+          $nic:
+            dhcp4: false
+            dhcp6: false
+            addresses: ["$IP/$PREFIX"]
+      EOF
+      chmod 600 /etc/netplan/60-eo-vlan.yaml
+      netplan apply
+      echo "VLAN $nic configured as $IP/$PREFIX"
+
+  # Geo whitelist refresher (copied from deploy/scripts/refresh-cidrs-nginx.sh at render time).
+  - path: /usr/local/bin/refresh-cidrs-nginx.sh
+    permissions: '0755'
+    encoding: b64
+    content: ${refresh_cidrs_b64}
+
+  - path: /etc/nginx/sites-available/eurobureau.conf
+    content: |
+      # Default-deny: only CIDRs listed in geo-whitelist.conf (value 0) are allowed.
+      geo $geo_blocked {
+          default 1;
+          include /etc/nginx/geo-whitelist.conf;
+      }
+
+      upstream app_backends {
+          ip_hash;
+          server ${app_a_ip}:80;
+          server ${app_b_ip}:80;
+      }
+
+      # The checks live inside "location /" so certbot's HTTP-01 challenge location is not geo-blocked,
+      # and certbot copies them into the 443 server block it generates.
+      server {
+          listen 80;
+          listen [::]:80;
+          server_name ${domain} www.${domain};
+
+          location / {
+              if ($host = www.${domain}) {
+                  return 301 https://${domain}$request_uri;
+              }
+              if ($geo_blocked) {
+                  return 403;
+              }
+
+              proxy_pass http://app_backends;
+              proxy_set_header Host $http_host;
+              proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+              proxy_set_header X-Real-IP $remote_addr;
+              proxy_set_header X-Forwarded-Proto $scheme;
+              proxy_http_version 1.1;
+              proxy_set_header Upgrade $http_upgrade;
+              proxy_set_header Connection "upgrade";
+              proxy_connect_timeout 5s;
+              proxy_read_timeout 300s;
+              client_max_body_size 10m;
+          }
+      }
+
+runcmd:
+  # Private network
+  - /usr/local/sbin/eo-vlan-up ${vlan_ip} ${vlan_prefix} || true
+
+  # Firewall (public web and SSH only)
+  - ufw default deny incoming
+  - ufw default allow outgoing
+  - ufw allow 22/tcp
+  - ufw allow 80/tcp
+  - ufw allow 443/tcp
+  - ufw --force enable
+
+  # nginx. The whitelist file must exist before nginx -t because the geo block includes it.
+  - touch /etc/nginx/geo-whitelist.conf
+  - rm -f /etc/nginx/sites-enabled/default
+  - ln -sf /etc/nginx/sites-available/eurobureau.conf /etc/nginx/sites-enabled/eurobureau.conf
+  - nginx -t && systemctl reload nginx
+
+  # Populate the whitelist (downloads ~60 country lists, then reloads nginx). Until this succeeds
+  # every request gets 403. Check: wc -l /etc/nginx/geo-whitelist.conf should be in the thousands.
+  - /usr/local/bin/refresh-cidrs-nginx.sh >> /var/log/cidrs-refresh.log 2>&1 || true
+  - echo '0 4 * * 0 root /usr/local/bin/refresh-cidrs-nginx.sh >> /var/log/cidrs-refresh.log 2>&1' > /etc/cron.d/cidrs-refresh
+  - chmod 644 /etc/cron.d/cidrs-refresh
+
+  # TLS is NOT requested at boot: DNS still points at the old proxy, so the challenge would fail.
+  # After switching DNS (eurobureau.eu AND www.eurobureau.eu) to this box, run on this box:
+  #   certbot --nginx -d ${domain} -d www.${domain} --non-interactive --agree-tos -m admin@eurobureau.eu
