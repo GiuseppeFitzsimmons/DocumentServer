@@ -24,6 +24,7 @@ services:
       SESSION_SECRET: ${SESSION_SECRET}
       DS_URL: ${DS_URL:-http://documentserver}
       DS_JWT_SECRET: ${JWT_SECRET}
+      DS_PEER_URLS: ${DS_PEER_URLS:-}
       TRUST_PROXY: "true"
       STORAGE_BACKEND: s3
       FILE_STORAGE_PATH: /data/files

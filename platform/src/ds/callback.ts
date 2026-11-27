@@ -6,8 +6,9 @@ import * as storage from '../storage/s3.js';
 import * as metadata from '../storage/metadata.js';
 import * as versionRepo from '../versions/repository.js';
 import { checkQuota } from '../storage/quota.js';
-import { markDocumentClosed, isDocumentKeyRetired } from './active-documents.js';
+import { markDocumentClosed, isDocumentKeyRetired, wasSessionMoved } from './active-documents.js';
 import { notifySaveComplete } from './save-events.js';
+import { setSaveStatus, clearSaveStatus, getSaveStatus } from './save-status.js';
 import path from 'path';
 
 export const callbackRouter = Router();
@@ -16,15 +17,6 @@ export const callbackRouter = Router();
 const MAX_SAVE_SIZE_BYTES = 2 * 1024 * 1024;
 // Warning threshold
 const WARN_SIZE_BYTES = 1600 * 1024;
-
-// In-memory store of recent save rejections/warnings (keyed by fileId)
-interface SaveStatus {
-  reason: 'size_limit_exceeded' | 'quota_exceeded' | 'size_warning';
-  size: number;
-  limit: number;
-  timestamp: number;
-}
-const saveRejections = new Map<string, SaveStatus>();
 
 export interface CallbackPayload {
   status: number;
@@ -36,7 +28,12 @@ export interface CallbackPayload {
   actions?: Array<{ type: number; userid: string }>;
 }
 
-async function archiveCurrentVersion(
+/**
+ * Copy the file's current content into a new version (blob + file_versions row), then
+ * prune to the version cap. Used before every overwrite: a save, a recovered forgotten
+ * copy, and a version restore.
+ */
+export async function archiveCurrentVersion(
   file: metadata.FileRecord,
   payload: CallbackPayload
 ): Promise<void> {
@@ -117,6 +114,85 @@ async function archiveCurrentVersion(
   } catch (err) {
     console.error('Failed to prune old versions', { fileId: file.id, err });
   }
+}
+
+export type SaveOutcome = { ok: true } | { ok: false; reason: 'size_limit_exceeded' | 'quota_exceeded' };
+
+/**
+ * Persist new document content for a file: size and quota checks, archive the prior
+ * version, upload, update metadata. Shared by the DS save callback and by recovery of a
+ * "forgotten" copy (platform/src/ds/forgotten.ts), so both apply exactly the same rules.
+ * A rejected save writes nothing (no version blob, no row).
+ */
+export async function applyDocumentSave(
+  file: metadata.FileRecord,
+  buffer: Buffer,
+  payload: Pick<CallbackPayload, 'actions' | 'changesurl' | 'history'>
+): Promise<SaveOutcome> {
+  // Reject save if file exceeds size limit
+  if (buffer.length > MAX_SAVE_SIZE_BYTES) {
+    console.warn('Save rejected: file exceeds size limit', {
+      fileId: file.id,
+      size: buffer.length,
+      limit: MAX_SAVE_SIZE_BYTES,
+    });
+    // Store rejection reason so client can query it
+    void setSaveStatus(file.id, {
+      reason: 'size_limit_exceeded',
+      size: buffer.length,
+      limit: MAX_SAVE_SIZE_BYTES,
+    });
+    return { ok: false, reason: 'size_limit_exceeded' };
+  }
+
+  // Reject save if account quota is exceeded. Version blobs are free and not
+  // counted in usage, so a save simply replaces the file's current size with
+  // the new buffer.
+  const quotaCheck = await checkQuota(file.userId, buffer.length, file.sizeBytes);
+  if (!quotaCheck.ok) {
+    console.warn('Save rejected: account quota exceeded', {
+      fileId: file.id,
+      userId: file.userId,
+      currentUsage: quotaCheck.quota.usedBytes,
+      newFileSize: buffer.length,
+      projected: quotaCheck.projectedBytes,
+      limit: quotaCheck.quota.limitBytes,
+    });
+    void setSaveStatus(file.id, {
+      reason: 'quota_exceeded',
+      size: quotaCheck.projectedBytes,
+      limit: quotaCheck.quota.limitBytes,
+    });
+    return { ok: false, reason: 'quota_exceeded' };
+  }
+
+  // Track warning state if approaching limit
+  if (buffer.length > WARN_SIZE_BYTES) {
+    void setSaveStatus(file.id, {
+      reason: 'size_warning',
+      size: buffer.length,
+      limit: MAX_SAVE_SIZE_BYTES,
+    });
+  } else {
+    // Clear any previous warning
+    void clearSaveStatus(file.id);
+  }
+
+  // Checks passed. NOW archive the prior version (uploads a blob + inserts a
+  // file_versions row). Done only for accepted saves so rejected attempts
+  // never grow storage.
+  try {
+    await archiveCurrentVersion(file, payload as CallbackPayload);
+  } catch (err) {
+    console.error('Failed to archive version, continuing with save', { fileId: file.id, err });
+  }
+
+  // Upload to storage, replacing previous version
+  await storage.upload(file.s3Key, buffer, file.mimeType);
+
+  // Update metadata
+  await metadata.updateFile(file.id, { sizeBytes: buffer.length });
+  return { ok: true };
 }
 
 // POST /api/ds/callback?fileId=
@@ -200,7 +276,9 @@ callbackRouter.post('/', async (req, res) => {
         url: payload.url,
         status: response.status,
       });
-      res.json({ error: 1 });
+      // Transient: DS only retries the callback on HTTP 429/5xx, so answer 503
+      // instead of 200 + error 1 (which makes DS store a "forgotten" copy).
+      res.status(503).json({ error: 1 });
       return;
     }
 
@@ -214,74 +292,11 @@ callbackRouter.post('/', async (req, res) => {
     }
     const buffer = Buffer.concat(chunks);
 
-    // Reject save if file exceeds size limit
-    if (buffer.length > MAX_SAVE_SIZE_BYTES) {
-      console.warn('Save rejected: file exceeds size limit', {
-        fileId,
-        size: buffer.length,
-        limit: MAX_SAVE_SIZE_BYTES,
-      });
-      // Store rejection reason so client can query it
-      saveRejections.set(fileId, {
-        reason: 'size_limit_exceeded',
-        size: buffer.length,
-        limit: MAX_SAVE_SIZE_BYTES,
-        timestamp: Date.now(),
-      });
+    const outcome = await applyDocumentSave(file, buffer, payload);
+    if (!outcome.ok) {
       res.json({ error: 1 });
       return;
     }
-
-    // Reject save if account quota is exceeded. Version blobs are free and not
-    // counted in usage, so a save simply replaces the file's current size with
-    // the new buffer.
-    const quotaCheck = await checkQuota(file.userId, buffer.length, file.sizeBytes);
-    if (!quotaCheck.ok) {
-      console.warn('Save rejected: account quota exceeded', {
-        fileId,
-        userId: file.userId,
-        currentUsage: quotaCheck.quota.usedBytes,
-        newFileSize: buffer.length,
-        projected: quotaCheck.projectedBytes,
-        limit: quotaCheck.quota.limitBytes,
-      });
-      saveRejections.set(fileId, {
-        reason: 'quota_exceeded',
-        size: quotaCheck.projectedBytes,
-        limit: quotaCheck.quota.limitBytes,
-        timestamp: Date.now(),
-      });
-      res.json({ error: 1 });
-      return;
-    }
-
-    // Track warning state if approaching limit
-    if (buffer.length > WARN_SIZE_BYTES) {
-      saveRejections.set(fileId, {
-        reason: 'size_warning',
-        size: buffer.length,
-        limit: MAX_SAVE_SIZE_BYTES,
-        timestamp: Date.now(),
-      });
-    } else {
-      // Clear any previous warning
-      saveRejections.delete(fileId);
-    }
-
-    // Checks passed — NOW archive the prior version (uploads a blob + inserts a
-    // file_versions row). Done only for accepted saves so rejected attempts
-    // never grow storage.
-    try {
-      await archiveCurrentVersion(file, payload);
-    } catch (err) {
-      console.error('Failed to archive version, continuing with save', { fileId, err });
-    }
-
-    // Upload to storage, replacing previous version
-    await storage.upload(file.s3Key, buffer, file.mimeType);
-
-    // Update metadata
-    await metadata.updateFile(file.id, { sizeBytes: buffer.length });
 
     // Notify any waiting export routes that this file is persisted
     notifySaveComplete(fileId);
@@ -295,29 +310,42 @@ callbackRouter.post('/', async (req, res) => {
 
     res.json({ error: 0 });
   } catch (err) {
+    // Unexpected failure (DS download threw, S3 or DB error). Treat as
+    // transient: 503 makes DS retry rather than store a forgotten copy.
     console.error('Callback handler error:', err);
-    res.json({ error: 1 });
+    res.status(503).json({ error: 1 });
+  }
+});
+
+// GET /api/ds/callback/session-moved?fileId=
+// The editor page asks this when it sees a disconnect. true means a deploy
+// dropped the editors on purpose so the document can move to another box, and
+// the page should reload. Any other disconnect (network loss) must not reload.
+callbackRouter.get('/session-moved', async (req, res) => {
+  const { fileId } = req.query as { fileId?: string };
+  if (!fileId || !/^[0-9a-f-]{36}$/i.test(fileId)) {
+    res.json({ moved: false });
+    return;
+  }
+  try {
+    res.json({ moved: await wasSessionMoved(fileId) });
+  } catch {
+    res.json({ moved: false });
   }
 });
 
 // GET /api/ds/callback/save-status?fileId=
-// Client polls this after onError to check if the save was rejected due to size
-callbackRouter.get('/save-status', (req, res) => {
+// Client polls this after onError to check if the save was rejected due to size or quota.
+// Statuses live in Redis for 60 s (ds/save-status.ts), so any portal can answer.
+callbackRouter.get('/save-status', async (req, res) => {
   const { fileId } = req.query as { fileId: string };
   if (!fileId) {
     res.json({ status: 'ok' });
     return;
   }
 
-  const entry = saveRejections.get(fileId);
+  const entry = await getSaveStatus(fileId);
   if (!entry) {
-    res.json({ status: 'ok' });
-    return;
-  }
-
-  // Only return entries from the last 60 seconds
-  if (Date.now() - entry.timestamp > 60_000) {
-    saveRejections.delete(fileId);
     res.json({ status: 'ok' });
     return;
   }

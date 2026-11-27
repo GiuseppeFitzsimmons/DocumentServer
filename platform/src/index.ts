@@ -20,6 +20,7 @@ import { resolveFontsDir } from './fonts/catalog.js';
 import { serveRouter } from './ds/serve.js';
 import { callbackRouter } from './ds/callback.js';
 import { forceSaveRouter } from './ds/forcesave.js';
+import { startSaveEvents } from './ds/save-events.js';
 import { versionRouter } from './versions/routes.js';
 import { exportRouter, internalExportRouter } from './export/routes.js';
 import { editorRouter } from './pages/editor.js';
@@ -211,6 +212,8 @@ app.use('/example', requireAuth, createProxyMiddleware({
 
 // Landing page (authenticated root)
 app.use('/', landingRouter);
+
+startSaveEvents();
 
 app.listen(config.PORT, () => {
   console.log(`Portal running on port ${config.PORT}`);

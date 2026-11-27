@@ -107,6 +107,46 @@ export async function isDocumentKeyRetired(documentKey: string): Promise<boolean
   return (await getRedis().exists(`${RETIRED_PREFIX}${documentKey}`)) === 1;
 }
 
+// --- Recovery lock ----------------------------------------------------------
+// Two people opening a file at once must not both recover its forgotten copy. The
+// second waits (up to waitMs) for the first to finish, then runs its own check, which
+// then finds nothing to do. Returns undefined if the lock could not be had in time.
+const RECOVER_LOCK_PREFIX = 'recover_lock:';
+
+export async function withRecoveryLock<T>(
+  fileId: string,
+  fn: () => Promise<T>,
+  waitMs = 15_000
+): Promise<T | undefined> {
+  const r = getRedis();
+  const k = `${RECOVER_LOCK_PREFIX}${fileId}`;
+  const deadline = Date.now() + waitMs;
+  while ((await r.set(k, '1', 'EX', 60, 'NX')) !== 'OK') {
+    if (Date.now() >= deadline) return undefined;
+    await new Promise((res) => setTimeout(res, 250));
+  }
+  try {
+    return await fn();
+  } finally {
+    await r.del(k).catch(() => {});
+  }
+}
+
+// --- Slot rotation: "session moved" marker -----------------------------------
+// Set just before a document's editors are dropped for a move. The editor page
+// asks for it when it sees a disconnect, and reloads only if the drop was ours
+// (a network blip must not reload a page whose unsaved text the user can still copy).
+const MOVED_PREFIX = 'session_moved:';
+export const SESSION_MOVED_TTL_SECONDS = 5 * 60;
+
+export async function markSessionMoved(fileId: string): Promise<void> {
+  await getRedis().set(`${MOVED_PREFIX}${fileId}`, '1', 'EX', SESSION_MOVED_TTL_SECONDS);
+}
+
+export async function wasSessionMoved(fileId: string): Promise<boolean> {
+  return (await getRedis().exists(`${MOVED_PREFIX}${fileId}`)) === 1;
+}
+
 /** Key of the open session for this file, or null if none is open. */
 export async function getActiveDocumentKey(fileId: string): Promise<string | null> {
   const r = getRedis();

@@ -9,6 +9,10 @@ const envSchema = z.object({
   SESSION_SECRET: z.string().min(16),
   DS_URL: z.string().url(),
   DS_INTERNAL_URL: z.string().default(''),
+  // Comma separated base URLs of every app box's DocumentServer. Used to find a
+  // document's leftover "forgotten" copy, which lives on one box only. Empty = this
+  // box's DocumentServer (DS_INTERNAL_URL) only.
+  DS_PEER_URLS: z.string().default(''),
   DS_JWT_SECRET: z.string().min(8),
   TRUST_PROXY: z.string().default('false'),
   FILE_STORAGE_PATH: z.string().default('/data/files'),

@@ -47,6 +47,16 @@ vi.mock('../../versions/repository.js', () => ({
   getLatestVersionNumber: vi.fn(() => Promise.resolve(0)),
 }));
 
+// The editor route tracks the session key in Redis and checks DocumentServer for a
+// forgotten copy. Keep both out of unit tests (they used to write `active_doc:file-456`
+// into whatever Redis the developer had running).
+vi.mock('../../ds/active-documents.js', () => ({
+  getOrCreateDocumentKey: vi.fn((_id: string, candidate: string) => Promise.resolve(candidate)),
+}));
+vi.mock('../../ds/forgotten.js', () => ({
+  recoverForgottenCopy: vi.fn(() => Promise.resolve({ recovered: false, reason: 'no-session' })),
+}));
+
 import * as sharingService from '../service.js';
 import { getFile } from '../../storage/metadata.js';
 import { download } from '../../storage/s3.js';

@@ -492,6 +492,26 @@
       document.location.reload();
     };
 
+    // A deploy moves documents between boxes by dropping their editors. The
+    // editor only tells us "disconnected" (not why), so ask the portal whether the
+    // drop was ours. Reload only then: after a network loss the read-only editor
+    // still holds text the user may want to copy out. The loop guard stops a stale
+    // marker from causing repeated reloads. The portal holds the reloaded page
+    // until the document's new box is ready.
+    config.events.onInfo = function(event) {
+      if (!event.data || event.data.connection !== 'disconnected') return;
+      var last = Number(sessionStorage.getItem('eoMovedReload') || 0);
+      if (Date.now() - last < 20000) return;
+      fetch('/api/ds/callback/session-moved?fileId=<%= fileId %>', { credentials: 'same-origin' })
+        .then(function(res) { return res.json(); })
+        .then(function(data) {
+          if (data.moved) {
+            sessionStorage.setItem('eoMovedReload', String(Date.now()));
+            document.location.reload();
+          }
+        }).catch(function() {});
+    };
+
     config.events.onRequestRestore = function(event) {
       var version = event.data.version;
       fetch('/api/files/<%= fileId %>/versions/' + version + '/restore', {

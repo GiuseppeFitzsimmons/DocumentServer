@@ -12,7 +12,11 @@ import threading
 import subprocess
 import os
 import re
+import sys
 from datetime import datetime
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import slot_rotation  # noqa: E402
 
 # Regex to strip ANSI escape sequences
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07|\x1b[()][A-Z0-9]|\x1b[#=<>]")
@@ -34,6 +38,11 @@ ENVIRONMENTS = {
         "host": "149.245.209.167",
         "user": "root",
         "label": "Dev App B",
+    },
+    "dev-app-c": {
+        "host": "157.173.36.215",
+        "user": "root",
+        "label": "Dev App C",
     },
     "dev-db": {
         "host": "149.245.209.168",
@@ -71,7 +80,11 @@ MULTI_SERVER = {
         "private_ips": {
             "dev-app-a": "10.0.1.11",
             "dev-app-b": "10.0.1.12",
+            "dev-app-c": "10.0.1.13",
         },
+        # Slot rotation only. Blue-Green keeps using "apps" (exactly two boxes).
+        "slot_apps": ["dev-app-a", "dev-app-b", "dev-app-c"],
+        "slots_conf_src": "deploy/nginx/nginx-proxy-dev-slots.conf",
         "compose_file": "docker-compose.multi.yml",
         "nginx_upstream": "app_backends",
         "nginx_conf": "/etc/nginx/sites-available/eo.conf",
@@ -115,6 +128,17 @@ ACTIONS = {
         "targets": ["dev-proxy", "dev-app-a", "dev-app-b", "dev-db", "prod-proxy", "prod-app-a", "prod-app-b", "prod-db"],
         "special": "bluegreen_deploy",
         "environment": "prod",
+        "no_cache": True,
+    },
+    "Rotate slots (Dev)": {
+        "targets": ["dev-proxy", "dev-app-a", "dev-app-b", "dev-app-c", "dev-db"],
+        "special": "slot_rotation",
+        "environment": "dev",
+    },
+    "Rotate slots no cache (Dev)": {
+        "targets": ["dev-proxy", "dev-app-a", "dev-app-b", "dev-app-c", "dev-db"],
+        "special": "slot_rotation",
+        "environment": "dev",
         "no_cache": True,
     },
     "Update Fonts (Dev)": {
@@ -476,6 +500,10 @@ class DeployHelper:
         elif action.get("special") == "db_jobs":
             self.current_thread = threading.Thread(
                 target=self._run_db_jobs, args=(env, action["environment"]), daemon=True
+            )
+        elif action.get("special") == "slot_rotation":
+            self.current_thread = threading.Thread(
+                target=self._run_slot_rotation, args=(action["environment"], action.get("no_cache", False)), daemon=True
             )
         elif action.get("special") == "bluegreen_deploy":
             self.current_thread = threading.Thread(
@@ -1068,6 +1096,349 @@ class DeployHelper:
         except Exception as e:
             self._log(f"  (image prune skipped: {e})\n", "info")
 
+    def _upgrade_commands(self, topology, environment, compose_file, no_cache=False):
+        """The ordered shell commands that bring one app box to the latest code and images.
+        Shared by Blue-Green and slot rotation so both deploy identically."""
+        build_cmd = (
+            f"cd /opt/euro-office/repo/deploy && docker compose -f {compose_file} build --no-cache && "
+            f"docker compose -f {compose_file} up -d"
+        ) if no_cache else (
+            f"cd /opt/euro-office/repo/deploy && docker compose -f {compose_file} down && "
+            f"docker compose -f {compose_file} up -d --build"
+        )
+        # Secrets the running box's .env can't learn from a git pull (cloud-
+        # init only writes .env on first boot). Source them from the local,
+        # gitignored tfvars and upsert into the box's .env before the portal
+        # is recreated, so no manual SSH editing is needed.
+        box_env = "/opt/euro-office/repo/deploy/.env"
+        tfvars = read_tfvars(topology.get("tfvars", "")) if topology.get("tfvars") else {}
+        # Public origin for links in emails (referral invites etc). Differs
+        # per environment; PLATFORM_BASE_URL is the internal origin and is
+        # useless in an email, so we set this explicitly.
+        public_base_url = "https://dev.eurobureau.eu" if environment == "dev" else "https://eurobureau.eu"
+        secret_pairs = [
+            ("PAYHIP_API_KEY", tfvars.get("payhip_api_key", "")),
+            ("PAYHIP_STORAGE_PRODUCTS", tfvars.get("payhip_storage_products", "")),
+            ("PUBLIC_BASE_URL", public_base_url),
+            # Every app box's DocumentServer over the private network, so the portal
+            # can reach the box holding a document (force-save, drop, forgotten-copy
+            # recovery). Derived from the topology, so adding a box needs no .env edit.
+            ("DS_PEER_URLS", ",".join(
+                f"http://{topology['private_ips'][k]}"
+                for k in topology.get("slot_apps", topology["apps"]))),
+        ]
+
+        commands = [
+            "cd /opt/euro-office/repo && git fetch && git checkout main && git pull && git submodule update --init fonts",
+            # Inject deploy-time secrets into the box .env (idempotent upsert).
+            env_upsert_cmd(box_env, secret_pairs),
+            # Reclaim disk BEFORE pulling the ~10GB DS image. Weeks of
+            # --no-cache builds pile up build cache (that filled the 40GB
+            # disk mid-deploy once). `builder prune -a` clears ALL unused
+            # build cache; `image prune -a` clears images not used by a
+            # RUNNING container. Safe on the idle server (not serving
+            # traffic); never touches layers of running containers.
+            "docker builder prune -a -f && docker image prune -a -f",
+            # Force-pull the DS image. `up -d` does NOT re-pull a tag that
+            # already exists locally, so a new :latest digest would be
+            # ignored and the box keeps serving the stale image (this bit us:
+            # the logo fix shipped to GHCR but dev kept the old image). An
+            # explicit pull fetches the new digest before recreate.
+            f"cd /opt/euro-office/repo/deploy && docker compose -f {compose_file} pull documentserver",
+            build_cmd,
+            # Explicitly recreate documentserver onto the freshly-pulled
+            # image. `up -d` usually detects the changed image ID and
+            # recreates, but we force it so a stale container can never
+            # survive a new image digest (the exact failure we hit: new
+            # image on GHCR, box kept serving the old container).
+            f"cd /opt/euro-office/repo/deploy && docker compose -f {compose_file} up -d --force-recreate documentserver",
+            # Always force-recreate nginx so it re-resolves the portal/
+            # documentserver container IPs. Docker reuses freed IPs on
+            # recreate, and nginx caches upstream IPs at startup — if nginx
+            # isn't recreated (the --no-cache path uses `up -d`, which leaves
+            # unchanged containers running), it can keep a stale IP where
+            # "portal" now points at the documentserver container, serving
+            # the DS welcome page at "/". The re-resolving nginx config makes
+            # this self-healing, but we still recreate to load config changes
+            # and as a guaranteed reset.
+            f"cd /opt/euro-office/repo/deploy && docker compose -f {compose_file} up -d --force-recreate nginx",
+        ]
+        return commands
+
+    # ------------------------------------------------------------------
+    # Slot rotation (design: .kiro/steering/n-slot-routing.md)
+    # ------------------------------------------------------------------
+    EDITOR_GATE = "/etc/nginx/eo-editor-gate"
+
+    def _exec(self, env, cmd, stream=False):
+        """Run one command over SSH. Returns (exit_code, stdout, stderr)."""
+        client = self._get_ssh_client(env)
+        try:
+            self._log_cmd(cmd)
+            stdin, stdout, stderr = client.exec_command(cmd)
+            out = ""
+            for line in iter(stdout.readline, ""):
+                out += line
+                if stream:
+                    self._log_stream(line)
+            err = stderr.read().decode()
+            return stdout.channel.recv_exit_status(), out, err
+        finally:
+            client.close()
+
+    def _upload(self, env, remote_path, content):
+        client = self._get_ssh_client(env)
+        try:
+            sftp = client.open_sftp()
+            with sftp.open(remote_path, "w") as f:
+                f.write(content)
+            sftp.close()
+        finally:
+            client.close()
+
+    def _wait_box_ready(self, env, compose_file, sleep=2):
+        """DS and portal healthy on one box. Returns True when both are."""
+        import time
+        base = f"cd /opt/euro-office/repo/deploy && docker compose -f {compose_file} exec -T "
+        portal_probe = (
+            "node -e \"fetch('http://localhost:3000/health')"
+            ".then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""
+        )
+        checks = [
+            ("document server", 60, base + "documentserver curl -sf http://localhost:80/healthcheck"),
+            ("portal", 30, base + "portal " + portal_probe),
+        ]
+        for name, tries, cmd in checks:
+            ok = False
+            for _ in range(tries):
+                if not self.running:
+                    return False
+                time.sleep(sleep)
+                try:
+                    if self._exec(env, cmd)[0] == 0:
+                        ok = True
+                        break
+                except Exception:
+                    pass
+            if not ok:
+                self._log(f"  ✗ {name} on {env['label']} not healthy in time\n", "error")
+                return False
+        return True
+
+    def _migrate_box(self, env, compose_file, sleep=2):
+        import time
+        cmd = (f"cd /opt/euro-office/repo/deploy && "
+               f"docker compose -f {compose_file} exec -T portal node dist/db/migrate.js")
+        for _ in range(30):
+            if not self.running:
+                return False
+            code, out, err = self._exec(env, cmd, stream=True)
+            if code == 0:
+                return True
+            text = out + err
+            if "is not running" in text or "No such service" in text or 'service "portal"' in text:
+                time.sleep(sleep)
+                continue
+            self._log(err, "error")
+            return False
+        return False
+
+    def _upgrade_box(self, env, topology, environment, compose_file, no_cache):
+        """Upgrade one box and require DS + portal to come up healthy. True on success."""
+        client = self._get_ssh_client(env)
+        try:
+            failed = self._run_upgrade_commands(
+                client, self._upgrade_commands(topology, environment, compose_file, no_cache))
+        finally:
+            client.close()
+        if failed:
+            self._log(f"  ✗ Upgrade of {env['label']} failed.\n", "error")
+            return False
+        if not self._wait_box_ready(env, compose_file):
+            return False
+        self._prune_images(env)
+        return True
+
+    def _drain_box(self, runner_env, target_ip, compose_file, timeout_s=120):
+        """Save and close every document open on the box at target_ip.
+
+        Runs the portal drain CLI on runner_env (the freshly upgraded spare) with the
+        portal pointed at the TARGET box's DocumentServer over the private network.
+        Tracked sessions live in shared Redis and saves go through the shared database,
+        so any box can drive the drain. The box being replaced therefore does not need
+        the new code, which is what makes the very first rotation possible.
+        """
+        code, out, err = self._exec(
+            runner_env,
+            f"cd /opt/euro-office/repo/deploy && docker compose -f {compose_file} exec -T "
+            f"-e DS_INTERNAL_URL=http://{target_ip} portal "
+            f"node dist/ds/drain-cli.js drain {timeout_s}",
+        )
+        for line in err.strip().splitlines()[-10:]:
+            self._log(f"    {line}\n")
+        last = out.strip().splitlines()[-1] if out.strip() else "(no output)"
+        self._log(f"    drain result: {last}\n")
+        return code == 0
+
+    def _set_gate(self, proxy_env, on):
+        cmd = f"touch {self.EDITOR_GATE}" if on else f"rm -f {self.EDITOR_GATE}"
+        return self._exec(proxy_env, cmd)[0] == 0
+
+    def _install_slots(self, proxy_env, nginx_conf, new_conf, backup):
+        """Write the new proxy config, validate, reload. Restores the old one on any failure."""
+        self._upload(proxy_env, "/tmp/eo-slots.new", new_conf)
+        steps = f"cp {nginx_conf} {backup} && cp /tmp/eo-slots.new {nginx_conf} && nginx -t && nginx -s reload"
+        code, out, err = self._exec(proxy_env, steps)
+        if code != 0:
+            self._log(err or out, "error")
+            self._exec(proxy_env, f"[ -f {backup} ] && cp {backup} {nginx_conf} && nginx -t && nginx -s reload")
+            return False
+        return True
+
+    def _run_slot_rotation(self, environment, no_cache=False):
+        """
+        Rotate N active slots onto freshly upgraded boxes, one slot at a time.
+
+        Upgrade an idle box, then for each slot: hold editor page loads, drain the
+        slot's current box (force-save, drop editors, wait for the closing saves), swap
+        the upgraded box into the slot, release the hold, upgrade the old box, which
+        becomes the next idle box. Nothing is changed in the proxy until the old box
+        has been drained, so no document is ever left on a box that stops serving it.
+        """
+        try:
+            topology = MULTI_SERVER.get(environment)
+            if not topology or "slot_apps" not in topology:
+                self._log(f"No slot topology defined for '{environment}'\n", "error")
+                self._set_status("Failed", "red")
+                return
+            proxy_env = ENVIRONMENTS[topology["proxy"]]
+            compose_file = topology["compose_file"]
+            ips = topology["private_ips"]
+            key_by_ip = {ips[k]: k for k in topology["slot_apps"]}
+            nginx_conf = topology["nginx_conf"]
+            backup = "/root/eo.conf.pre-rotate"
+
+            self._set_status("Slot rotation in progress...", "orange")
+            self._log_header(f"Slot rotation on {environment}")
+
+            code, conf, err = self._exec(proxy_env, f"cat {nginx_conf}")
+            if code != 0:
+                self._log(f"  ✗ Cannot read {nginx_conf}: {err}\n", "error")
+                self._set_status("Failed - proxy unreadable", "red")
+                return
+            if "eo-editor-gate" not in conf:
+                self._log("  ✗ The proxy still has an older slots config (no rotation hold). "
+                          "Reinstall deploy/nginx/nginx-proxy-dev-slots.conf first.\n", "error")
+                self._set_status("Failed - proxy config out of date", "red")
+                return
+            try:
+                slots = slot_rotation.parse_slots(conf)
+            except slot_rotation.SlotConfigError as e:
+                self._log(f"  ✗ {e}\n", "error")
+                self._set_status("Failed - proxy slots unreadable", "red")
+                return
+            unknown = [ip for ip in slots if ip not in key_by_ip]
+            if unknown:
+                self._log(f"  ✗ Slot boxes {unknown} are not in the configured host list.\n", "error")
+                self._set_status("Failed - unknown slot box", "red")
+                return
+            all_ips = [ips[k] for k in topology["slot_apps"]]
+            idle = slot_rotation.idle_boxes(slots, all_ips)
+            if not idle:
+                self._log("  ✗ No idle box to rotate onto. Every box is already in a slot.\n", "error")
+                self._set_status("Failed - no idle box", "red")
+                return
+
+            def label(ip):
+                return ENVIRONMENTS[key_by_ip[ip]]["label"]
+
+            self._log(f"  Slots: {[label(s) for s in slots]}\n", "info")
+            self._log(f"  Idle:  {[label(s) for s in idle]}\n", "info")
+
+            # Upgrade the first idle box, check it, run migrations once (shared database).
+            spare = idle[0]
+            spare_env = ENVIRONMENTS[key_by_ip[spare]]
+            self._log(f"\n→ Upgrading idle box {label(spare)}...\n", "info")
+            if not self._upgrade_box(spare_env, topology, environment, compose_file, no_cache):
+                self._set_status("Failed - idle upgrade error", "red")
+                return
+            self._log(f"\n→ Running DB migrations on {label(spare)}...\n", "info")
+            if not self._migrate_box(spare_env, compose_file):
+                self._log("  ✗ Migrations failed. Nothing was changed on the proxy.\n", "error")
+                self._set_status("Failed - migration error", "red")
+                return
+            self._log("  ✓ Migrations complete\n", "success")
+
+            for index in range(len(slots)):
+                if not self.running:
+                    return
+                old = slots[index]
+                old_env = ENVIRONMENTS[key_by_ip[old]]
+                self._log(f"\n=== Slot {index + 1}: {label(old)} -> {label(spare)} ===\n", "info")
+
+                # 1. Hold editor page loads so no editor opens on the box being replaced.
+                if not self._set_gate(proxy_env, True):
+                    self._log("  ✗ Could not set the rotation hold. Stopping.\n", "error")
+                    self._set_status("Failed - proxy hold", "red")
+                    return
+
+                # 2. Drain the old box while the slot still points at it. Run it twice:
+                #    the second pass catches anyone who connected during the first.
+                self._log(f"→ Draining {label(old)} from {label(spare)} (save, drop editors, wait for closing saves)...\n", "info")
+                drained = (self._drain_box(spare_env, old, compose_file)
+                           and self._drain_box(spare_env, old, compose_file))
+                if not drained:
+                    self._set_gate(proxy_env, False)
+                    self._log(f"  ✗ Drain of {label(old)} did not finish cleanly. The slot was NOT swapped; "
+                              f"traffic still goes to {label(old)}. Users may need to reload.\n", "error")
+                    self._set_status("Failed - drain", "red")
+                    return
+
+                # 3. Swap the upgraded box into the slot.
+                new_slots = slot_rotation.replace_slot(slots, index, spare)
+                try:
+                    new_conf = slot_rotation.render(conf, new_slots)
+                except slot_rotation.SlotConfigError as e:
+                    self._set_gate(proxy_env, False)
+                    self._log(f"  ✗ {e}\n", "error")
+                    self._set_status("Failed - proxy config", "red")
+                    return
+                self._log(f"→ Swapping slot {index + 1} to {label(spare)}...\n", "info")
+                if not self._install_slots(proxy_env, nginx_conf, new_conf, backup):
+                    self._set_gate(proxy_env, False)
+                    self._log("  ✗ Proxy rejected the new config and was restored.\n", "error")
+                    self._set_status("Failed - swap", "red")
+                    return
+                slots, conf = new_slots, new_conf
+
+                # 4. Release the hold: reloaded editors now open on the new box.
+                self._set_gate(proxy_env, False)
+                self._log(f"  ✓ Slot {index + 1} is now {label(spare)}\n", "success")
+
+                # 5. Upgrade the old box; it is the spare for the next slot.
+                self._log(f"\n→ Upgrading {label(old)}...\n", "info")
+                if not self._upgrade_box(old_env, topology, environment, compose_file, no_cache):
+                    self._log(f"  ✗ {label(old)} failed to upgrade. Slot {index + 1} is serving from "
+                              f"{label(slots[index])}; the remaining slots were not rotated.\n", "error")
+                    self._set_status("Failed - old box upgrade", "red")
+                    return
+                spare = old
+                spare_env = old_env
+
+            self._log("\n✓ Slot rotation complete\n", "success")
+            self._log(f"  Slots: {[label(s) for s in slots]}\n", "info")
+            self._log(f"  Idle:  {[label(s) for s in slot_rotation.idle_boxes(slots, all_ips)]}\n", "info")
+            self._set_status("Done", "green")
+        except Exception as e:
+            try:
+                self._set_gate(ENVIRONMENTS[MULTI_SERVER[environment]["proxy"]], False)
+            except Exception:
+                pass
+            self._log(f"\n✗ Error: {e}\n", "error")
+            self._set_status("Error", "red")
+        finally:
+            self._set_running(False)
+
     def _run_bluegreen_deploy(self, environment, no_cache=False):
         """
         Blue-green deploy:
@@ -1145,64 +1516,7 @@ class DeployHelper:
             # Step 1: Upgrade the idle server
             self._log(f"\n→ Upgrading idle server ({idle_env['label']})...\n", "info")
             client = self._get_ssh_client(idle_env)
-            build_cmd = (
-                f"cd /opt/euro-office/repo/deploy && docker compose -f {compose_file} build --no-cache && "
-                f"docker compose -f {compose_file} up -d"
-            ) if no_cache else (
-                f"cd /opt/euro-office/repo/deploy && docker compose -f {compose_file} down && "
-                f"docker compose -f {compose_file} up -d --build"
-            )
-            # Secrets the running box's .env can't learn from a git pull (cloud-
-            # init only writes .env on first boot). Source them from the local,
-            # gitignored tfvars and upsert into the box's .env before the portal
-            # is recreated, so no manual SSH editing is needed.
-            box_env = "/opt/euro-office/repo/deploy/.env"
-            tfvars = read_tfvars(topology.get("tfvars", "")) if topology.get("tfvars") else {}
-            # Public origin for links in emails (referral invites etc). Differs
-            # per environment; PLATFORM_BASE_URL is the internal origin and is
-            # useless in an email, so we set this explicitly.
-            public_base_url = "https://dev.eurobureau.eu" if environment == "dev" else "https://eurobureau.eu"
-            secret_pairs = [
-                ("PAYHIP_API_KEY", tfvars.get("payhip_api_key", "")),
-                ("PAYHIP_STORAGE_PRODUCTS", tfvars.get("payhip_storage_products", "")),
-                ("PUBLIC_BASE_URL", public_base_url),
-            ]
-
-            commands = [
-                "cd /opt/euro-office/repo && git fetch && git checkout main && git pull && git submodule update --init fonts",
-                # Inject deploy-time secrets into the box .env (idempotent upsert).
-                env_upsert_cmd(box_env, secret_pairs),
-                # Reclaim disk BEFORE pulling the ~10GB DS image. Weeks of
-                # --no-cache builds pile up build cache (that filled the 40GB
-                # disk mid-deploy once). `builder prune -a` clears ALL unused
-                # build cache; `image prune -a` clears images not used by a
-                # RUNNING container. Safe on the idle server (not serving
-                # traffic); never touches layers of running containers.
-                "docker builder prune -a -f && docker image prune -a -f",
-                # Force-pull the DS image. `up -d` does NOT re-pull a tag that
-                # already exists locally, so a new :latest digest would be
-                # ignored and the box keeps serving the stale image (this bit us:
-                # the logo fix shipped to GHCR but dev kept the old image). An
-                # explicit pull fetches the new digest before recreate.
-                f"cd /opt/euro-office/repo/deploy && docker compose -f {compose_file} pull documentserver",
-                build_cmd,
-                # Explicitly recreate documentserver onto the freshly-pulled
-                # image. `up -d` usually detects the changed image ID and
-                # recreates, but we force it so a stale container can never
-                # survive a new image digest (the exact failure we hit: new
-                # image on GHCR, box kept serving the old container).
-                f"cd /opt/euro-office/repo/deploy && docker compose -f {compose_file} up -d --force-recreate documentserver",
-                # Always force-recreate nginx so it re-resolves the portal/
-                # documentserver container IPs. Docker reuses freed IPs on
-                # recreate, and nginx caches upstream IPs at startup — if nginx
-                # isn't recreated (the --no-cache path uses `up -d`, which leaves
-                # unchanged containers running), it can keep a stale IP where
-                # "portal" now points at the documentserver container, serving
-                # the DS welcome page at "/". The re-resolving nginx config makes
-                # this self-healing, but we still recreate to load config changes
-                # and as a guaranteed reset.
-                f"cd /opt/euro-office/repo/deploy && docker compose -f {compose_file} up -d --force-recreate nginx",
-            ]
+            commands = self._upgrade_commands(topology, environment, compose_file, no_cache)
             failed_cmd = self._run_upgrade_commands(client, commands)
             client.close()
             if failed_cmd:

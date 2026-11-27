@@ -47,6 +47,18 @@ RUN sed -i 's/10\.0\.0/4.3.0/g' \
 RUN sed -i 's/"mode": "development"/"mode": "production"/' \
       /etc/onlyoffice/documentserver/default.json
 
+# Callback retries. DS retries a failed save callback only on HTTP 429/5xx. The
+# stock policy (3 retries, 1s/2s/4s) gives up after ~7s, which is shorter than
+# a deploy swap or a brief portal outage, and DS then stores a "forgotten" copy.
+# 9 retries with a 60s cap wait about 4 minutes in total (1,2,4,8,16,32,60,60,60).
+RUN node -e ' \
+  const f="/etc/onlyoffice/documentserver/default.json"; \
+  const fs=require("fs"); const j=JSON.parse(fs.readFileSync(f,"utf8")); \
+  const o=j.services.CoAuthoring.callbackBackoffOptions; \
+  o.retries=9; o.timeout.maxTimeout=60000; \
+  fs.writeFileSync(f, JSON.stringify(j,null,2)); \
+  console.log("callbackBackoffOptions:", JSON.stringify(o));'
+
 # Custom fonts are MOUNTED at runtime (not baked), so font updates are just a
 # git pull + container restart — no image rebuild/push. We wipe the stock
 # core-fonts and leave an empty core-fonts/custom/ for the bind-mount to fill.

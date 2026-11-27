@@ -15,14 +15,11 @@ import { cleanPdf, GhostscriptError } from './pdf-service.js';
 import { extractHeadings } from './heading-extractor.js';
 import { waitForSave } from '../ds/save-events.js';
 import { getActiveDocumentKey } from '../ds/active-documents.js';
+import { dsCommandForDocument } from '../ds/command-service.js';
 import { config } from '../config.js';
 import jwt from 'jsonwebtoken';
 
 const DOCX_MIME_TYPE = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
-
-const DS_COMMAND_URL = config.DS_INTERNAL_URL
-  ? `${config.DS_INTERNAL_URL}/coauthoring/CommandService.ashx`
-  : 'http://documentserver:8000/coauthoring/CommandService.ashx';
 
 /**
  * Outcome of ensureSavedToS3.
@@ -47,24 +44,15 @@ type SaveOutcome = 'saved' | 'nochanges' | 'notopen';
  *   'unknown'    → unexpected response
  */
 async function sendForcesave(key: string): Promise<'accepted' | 'nochanges' | 'mismatch' | 'unknown'> {
-  const payload = { c: 'forcesave', key, userdata: 'export' };
-  const token = jwt.sign(payload, config.DS_JWT_SECRET, { expiresIn: '1m' });
-
-  const response = await fetch(DS_COMMAND_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
-    body: JSON.stringify({ ...payload, token }),
-  });
-  const responseText = await response.text();
-  console.log(`[export:save] DS response for key=${key} (${response.status}): ${responseText}`);
-
+  // The document is on one box; ask all and use the answer of the one that has it.
   let result: { error?: number };
   try {
-    result = JSON.parse(responseText);
-  } catch {
-    console.warn('[export:save] Could not parse DS response as JSON');
-    return 'unknown';
+    result = await dsCommandForDocument({ c: 'forcesave', key, userdata: 'export' }, 'export:save');
+  } catch (err) {
+    console.warn('[export:save] Forcesave request failed:', err);
+    throw err;
   }
+  console.log(`[export:save] DS answer for key=${key}: ${JSON.stringify(result)}`);
 
   switch (result.error) {
     case 0: return 'accepted';

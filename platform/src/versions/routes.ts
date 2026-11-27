@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { markDocumentClosed, getActiveDocumentKey, retireDocumentKey } from '../ds/active-documents.js';
-import { dsCommand } from '../ds/command-service.js';
+import { archiveCurrentVersion } from '../ds/callback.js';
+import { dsCommandForDocument, dsCommandAll } from '../ds/command-service.js';
 import { waitForSave } from '../ds/save-events.js';
 import jwt from 'jsonwebtoken';
 import { config } from '../config.js';
@@ -257,7 +258,7 @@ versionRouter.post('/:fileId/versions/:ver/restore', requireAuth, async (req, re
     if (sessionKey) {
       try {
         const saved = waitForSave(file.id, 10000);
-        const fs = await dsCommand({ c: 'forcesave', key: sessionKey, userdata: 'restore' }, 'restore');
+        const fs = await dsCommandForDocument({ c: 'forcesave', key: sessionKey, userdata: 'restore' }, 'restore');
         if (fs?.error === 0) {
           if (!(await saved)) {
             console.warn('[versions] Pre-restore force-save not confirmed within 10s', { fileId: file.id });
@@ -270,9 +271,12 @@ versionRouter.post('/:fileId/versions/:ver/restore', requireAuth, async (req, re
       await retireDocumentKey(sessionKey);
 
       try {
-        const drop = await dsCommand({ c: 'drop', key: sessionKey }, 'restore');
-        if (drop?.error !== 0 && drop?.error !== 1) {
-          console.warn('[versions] DS drop returned an error', { fileId: file.id, drop });
+        // Drop is harmless on a box that does not hold the session (it answers 0), so
+        // send it to every box rather than guess which one has it.
+        const drops = await dsCommandAll({ c: 'drop', key: sessionKey }, 'restore');
+        const bad = drops.filter((d) => !d.result || (d.result.error !== 0 && d.result.error !== 1));
+        if (bad.length) {
+          console.warn('[versions] DS drop failed on some boxes', { fileId: file.id, bad });
         }
       } catch (err) {
         console.error('[versions] DS drop failed, continuing', { fileId: file.id, err });
@@ -283,7 +287,21 @@ versionRouter.post('/:fileId/versions/:ver/restore', requireAuth, async (req, re
       );
     }
 
-    // Copy archived version content to current file key (no new version created)
+    // Keep what is current before overwriting it. That is the content just written by
+    // the force-save above (the session's latest edits), or the last saved state when
+    // no editor was open. Re-read the file: the force-save changed its content and
+    // updated_at since `access.file` was loaded. If archiving fails, stop: restoring
+    // anyway would destroy the current content with no copy.
+    const current = (await metadata.getFile(file.id)) ?? file;
+    try {
+      await archiveCurrentVersion(current, { status: 0, actions: [{ type: 0, userid: userId }] });
+    } catch (err) {
+      console.error('[versions] Could not archive current content; restore aborted', { fileId: file.id, err });
+      res.status(500).json({ error: 'Could not keep a copy of the current version; nothing was restored' });
+      return;
+    }
+
+    // Copy the restored version's content to the current file key
     await storage.upload(file.s3Key, versionContent, file.mimeType);
     await metadata.updateFile(file.id, { sizeBytes: versionContent.length });
 

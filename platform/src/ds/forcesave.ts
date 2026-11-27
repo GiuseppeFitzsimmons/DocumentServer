@@ -18,7 +18,7 @@
 import { Router } from 'express';
 import { pool } from '../db/pool.js';
 import { getDocumentsToForceSave, getActiveDocuments } from './active-documents.js';
-import { dsCommand as sharedDsCommand } from './command-service.js';
+import { dsCommand as sharedDsCommand, dsCommandForDocument } from './command-service.js';
 
 export const forceSaveRouter = Router();
 
@@ -28,14 +28,14 @@ async function dsCommand(payload: Record<string, unknown>): Promise<any> {
 
 // DS forcesave error codes that are non-fatal:
 // 1 = document key missing/unknown (not open)
-// 3 = no changes to save
-const NON_FATAL_ERRORS = new Set([1, 3]);
+// 4 = open, no changes to save (DS 9.4.0; 3 is DS generic failure, not harmless)
+const NON_FATAL_ERRORS = new Set([1, 4]);
 
 /**
  * Wait for a file's updated_at to change from its current value.
  * This confirms the callback actually completed and persisted to DB.
  */
-async function waitForSaveConfirmation(
+export async function waitForSaveConfirmation(
   fileId: string,
   previousUpdatedAt: Date,
   timeoutMs: number = 15000
@@ -124,11 +124,12 @@ forceSaveRouter.post('/forcesave', async (req, res) => {
       const batch = documents.slice(i, i + concurrency);
       const results = await Promise.allSettled(
         batch.map(async ({ fileId, documentKey }) => {
-          const result = await dsCommand({
+          // The document is on one box; ask all and use the answer of the one that has it.
+          const result = await dsCommandForDocument({
             c: 'forcesave',
             key: documentKey,
             userdata: 'deploy',
-          });
+          }, 'forcesave');
 
           if (result.error === 0) {
             return { status: 'saved' as const, fileId, key: documentKey };

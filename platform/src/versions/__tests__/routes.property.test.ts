@@ -51,6 +51,7 @@ vi.mock('../repository.js', () => ({
   getVersion: (...args: unknown[]) => mockGetVersion(...args),
   getLatestVersionNumber: (...args: unknown[]) => mockGetLatestVersionNumber(...args),
   insertVersion: (...args: unknown[]) => mockInsertVersion(...args),
+  pruneOldVersions: vi.fn(async () => []),
 }));
 
 const mockGetShare = vi.fn();
@@ -200,7 +201,10 @@ describe('Property 14: Restore overwrites current file with archived content', (
           mockUpdateFile.mockResolvedValue({});
 
           const archivedContent = Buffer.from(archivedBytes);
-          mockDownload.mockResolvedValueOnce(Readable.from([archivedContent]));
+          mockDownload
+            .mockResolvedValueOnce(Readable.from([archivedContent]))
+            .mockResolvedValueOnce(Readable.from([Buffer.from('current')]));
+          mockGetLatestVersionNumber.mockResolvedValue(1);
 
           const app = createApp();
           const result = await makeRequest(app, 'POST', `/api/files/${fileId}/versions/1/restore`);
@@ -208,8 +212,9 @@ describe('Property 14: Restore overwrites current file with archived content', (
           expect(result.status).toBe(200);
 
           // Upload should write archivedContent to current key
-          if (mockUpload.mock.calls.length >= 1) {
-            const restoreCall = mockUpload.mock.calls[0];
+          expect(mockUpload.mock.calls.length).toBe(2);
+          {
+            const restoreCall = mockUpload.mock.calls[mockUpload.mock.calls.length - 1];
             expect(restoreCall[0]).toBe(file.s3Key);
             expect(Buffer.compare(restoreCall[1], archivedContent)).toBe(0);
           }

@@ -23,7 +23,8 @@ TEMPLATES = os.path.join(ROOT, "infra", "euronodes")
 ENVS = {
     "dev": {
         "cidr": "10.0.1.0/24", "prefix": "24",
-        "db": "10.0.1.10", "app-a": "10.0.1.11", "app-b": "10.0.1.12", "proxy": "10.0.1.1",
+        "db": "10.0.1.10", "app-a": "10.0.1.11", "app-b": "10.0.1.12", "app-c": "10.0.1.13",
+        "proxy": "10.0.1.1",
         "default_domain": "dev.eurobureau.eu",
     },
     "prod": {
@@ -38,6 +39,7 @@ ROLE_TEMPLATE = {
     "db": "cloud-init-db.yaml",
     "app-a": "cloud-init-app.yaml",
     "app-b": "cloud-init-app.yaml",
+    "app-c": "cloud-init-app.yaml",
     "proxy": "cloud-init-proxy.yaml",
 }
 
@@ -123,12 +125,12 @@ def main():
     if len(sys.argv) < 2 or sys.argv[1] not in ENVS:
         sys.exit(__doc__)
     env = sys.argv[1]
-    roles = sys.argv[2:] or list(ROLE_TEMPLATE)
+    roles = sys.argv[2:] or [r for r in ROLE_TEMPLATE if r in ENVS[env]]
     out_dir = os.path.join(TEMPLATES, "rendered", env)
     os.makedirs(out_dir, exist_ok=True)
 
     for role in roles:
-        if role not in ROLE_TEMPLATE:
+        if role not in ROLE_TEMPLATE or role not in ENVS[env]:
             sys.exit(f"Unknown role {role}. Choose from {list(ROLE_TEMPLATE)}")
         template = ENV_TEMPLATE_OVERRIDES.get((env, role), ROLE_TEMPLATE[role])
         with open(os.path.join(TEMPLATES, template)) as fh:

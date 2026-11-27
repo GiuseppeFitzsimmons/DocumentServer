@@ -50,6 +50,7 @@ vi.mock('../repository.js', () => ({
   getVersion: (...args: unknown[]) => mockGetVersion(...args),
   getLatestVersionNumber: (...args: unknown[]) => mockGetLatestVersionNumber(...args),
   insertVersion: (...args: unknown[]) => mockInsertVersion(...args),
+  pruneOldVersions: vi.fn(async () => []),
 }));
 
 const mockGetShare = vi.fn();
@@ -196,15 +197,22 @@ describe('POST /api/files/:fileId/versions/:ver/restore', () => {
     mockGetFile.mockResolvedValue(file);
     mockGetShare.mockResolvedValue(null);
     mockGetVersion.mockResolvedValue({ s3Key: 'user-1/file-1/versions/1.docx', versionNumber: 1 });
-    mockDownload.mockResolvedValueOnce(Readable.from([Buffer.from('old content')]));
+    mockDownload
+      .mockResolvedValueOnce(Readable.from([Buffer.from('old content')]))      // the version to restore
+      .mockResolvedValueOnce(Readable.from([Buffer.from('current content')])); // archived first
+    mockGetLatestVersionNumber.mockResolvedValue(3);
 
     const app = createApp();
     const result = await makeRequest(app, 'POST', '/api/files/file-1/versions/1/restore');
 
     expect(result.status).toBe(200);
     expect(result.body.success).toBe(true);
-    expect(mockUpload).toHaveBeenCalledTimes(1);
-    expect(mockUpload).toHaveBeenCalledWith(file.s3Key, expect.any(Buffer), file.mimeType);
+    // 1st upload keeps the current content as a new version, 2nd writes the restored one.
+    expect(mockUpload).toHaveBeenCalledTimes(2);
+    expect(mockUpload.mock.calls[0][0]).toBe('user-1/file-1/versions/4.docx');
+    expect(mockUpload.mock.calls[0][1].toString()).toBe('current content');
+    expect(mockInsertVersion).toHaveBeenCalledTimes(1);
+    expect(mockUpload.mock.calls[1]).toEqual([file.s3Key, Buffer.from('old content'), file.mimeType]);
   });
 
   it('returns 403 for shared user without edit permission', async () => {
