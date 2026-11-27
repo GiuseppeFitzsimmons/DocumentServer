@@ -1196,6 +1196,47 @@ class DeployHelper:
         finally:
             client.close()
 
+    def _wait_fonts_settled(self, env, compose_file, timeout_s=900, sleep=5):
+        """Wait until the box's DocumentServer has finished its startup font step.
+
+        With GENERATE_FONTS=true the DS image regenerates the font index after start
+        and then restarts docservice and the converter. The healthcheck passes before
+        that, so without this wait a box joins a slot and drops every editor on it a
+        few minutes later. deploy/scripts/ds-fonts-settled.sh (run inside the
+        container) decides; it is piped in, so no copy on the box is needed.
+        """
+        import time
+        script_path = os.path.join(REPO_ROOT, "deploy", "scripts", "ds-fonts-settled.sh")
+        with open(script_path) as fh:
+            script = fh.read()
+        cmd = (f"cd /opt/euro-office/repo/deploy && "
+               f"docker compose -f {compose_file} exec -T documentserver sh -s")
+        deadline = time.time() + timeout_s
+        last = ""
+        while time.time() < deadline:
+            if not self.running:
+                return False
+            client = self._get_ssh_client(env)
+            try:
+                stdin, stdout, stderr = client.exec_command(cmd)
+                stdin.write(script)
+                stdin.channel.shutdown_write()
+                out = stdout.read().decode().strip()
+                code = stdout.channel.recv_exit_status()
+            except Exception as e:
+                out, code = f"check failed: {e}", 1
+            finally:
+                client.close()
+            if out != last:
+                self._log(f"    {out}\n")
+                last = out
+            if code == 0:
+                return True
+            time.sleep(sleep)
+        self._log(f"  ✗ {env['label']}: DocumentServer font step did not finish within "
+                  f"{timeout_s // 60} min\n", "error")
+        return False
+
     def _wait_box_ready(self, env, compose_file, sleep=2):
         """DS and portal healthy on one box. Returns True when both are."""
         import time
@@ -1253,6 +1294,11 @@ class DeployHelper:
             client.close()
         if failed:
             self._log(f"  ✗ Upgrade of {env['label']} failed.\n", "error")
+            return False
+        if not self._wait_box_ready(env, compose_file):
+            return False
+        self._log(f"  Waiting for {env['label']} DocumentServer to finish its font step...\n", "info")
+        if not self._wait_fonts_settled(env, compose_file):
             return False
         if not self._wait_box_ready(env, compose_file):
             return False
@@ -1582,6 +1628,18 @@ class DeployHelper:
                 self._set_status("Failed - portal unhealthy", "red")
                 return
             self._log("  ✓ Portal healthy\n", "success")
+
+            # The font step restarts DS a few minutes after start; flipping traffic
+            # before it would drop every user a few minutes later.
+            self._log(f"\n→ Waiting for {idle_env['label']} DocumentServer to finish its font step...\n", "info")
+            if not self._wait_fonts_settled(idle_env, compose_file):
+                self._set_status("Failed - font step did not finish", "red")
+                return
+            if not self._wait_box_ready(idle_env, compose_file):
+                self._log("  ✗ Not healthy after the font step. Not flipping traffic.\n", "error")
+                self._set_status("Failed - unhealthy after font step", "red")
+                return
+            self._log("  ✓ Font step finished, box healthy\n", "success")
 
             # Only now that the new stack is confirmed healthy is it safe to drop old
             # images. Pruning earlier meant a failed build also deleted the last

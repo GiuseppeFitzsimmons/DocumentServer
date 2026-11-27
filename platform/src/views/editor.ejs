@@ -382,6 +382,17 @@
   <script>
     var config = <%- JSON.stringify(editorConfig) %>;
 
+    // Every reload this page starts goes through here. The editor iframe asks
+    // "leave this page?" while it holds local changes, and the browser shows that
+    // prompt for a scripted reload too, so the reload stalls until the user answers.
+    // Each caller reloads because the editor can no longer use what it holds (a
+    // restored or refreshed file, a session moved by a deploy), so remove the editor
+    // first. A reload or close the user starts still prompts as before.
+    function reloadEditorPage() {
+      try { if (typeof docEditor !== 'undefined' && docEditor) docEditor.destroyEditor(); } catch (e) {}
+      document.location.reload();
+    }
+
     // Where users go to unlock more storage (shown on quota-exceeded save).
     var STORAGE_UPGRADE_URL = 'https://payhip.com/eurobureau';
 
@@ -481,15 +492,15 @@
     };
 
     config.events.onRequestHistoryClose = function() {
-      document.location.reload();
+      reloadEditorPage();
     };
 
     config.events.onOutdatedVersion = function() {
-      document.location.reload();
+      reloadEditorPage();
     };
 
     config.events.onRequestRefreshFile = function() {
-      document.location.reload();
+      reloadEditorPage();
     };
 
     // A deploy moves documents between boxes by dropping their editors. The
@@ -507,7 +518,7 @@
         .then(function(data) {
           if (data.moved) {
             sessionStorage.setItem('eoMovedReload', String(Date.now()));
-            document.location.reload();
+            reloadEditorPage();
           }
         }).catch(function() {});
     };
@@ -520,7 +531,7 @@
         headers: { 'Content-Type': 'application/json' }
       }).then(function(res) {
         if (!res.ok) throw new Error('Restore failed');
-        document.location.reload();
+        reloadEditorPage();
       }).catch(function(err) {
         console.error('onRequestRestore error:', err);
         alert('Failed to restore version');
