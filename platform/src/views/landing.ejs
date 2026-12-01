@@ -501,7 +501,7 @@
         maybeWarnQuota(result.quota);
         window.open('/editor/' + result.id, '_blank');
       } catch (err) {
-        if (err.status === 413) {
+        if (err.status === 413 && err.quota) {
           showStorageModal(err.quota, 'full');
         } else {
           showError(err.message || 'Failed to create document');
@@ -519,7 +519,7 @@
         expandedFolders.add(folderId);
         renderFileTree();
       } catch (err) {
-        if (err.status === 413) {
+        if (err.status === 413 && err.quota) {
           showStorageModal(err.quota, 'full');
         } else {
           showError(err.message || 'Failed to create document');
@@ -1110,7 +1110,7 @@
         fileTreeCache.set(null, data);
         renderFileTree();
       } catch (err) {
-        if (err.status === 413) {
+        if (err.status === 413 && err.quota) {
           showStorageModal(err.quota, 'full');
         } else {
           showError(err.message || 'Failed to upload file');
