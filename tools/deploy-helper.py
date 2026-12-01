@@ -64,6 +64,11 @@ ENVIRONMENTS = {
         "user": "root",
         "label": "Prod App B",
     },
+    "prod-app-c": {
+        "host": "",  # public IP of the third prod box: set when it is provisioned
+        "user": "root",
+        "label": "Prod App C",
+    },
     "prod-db": {
         "host": "149.245.209.184",
         "user": "root",
@@ -85,6 +90,7 @@ MULTI_SERVER = {
         # Slot rotation only. Blue-Green keeps using "apps" (exactly two boxes).
         "slot_apps": ["dev-app-a", "dev-app-b", "dev-app-c"],
         "slots_conf_src": "deploy/nginx/nginx-proxy-dev-slots.conf",
+        "slots_install": "deploy/scripts/install-dev-slots-proxy.sh",
         "compose_file": "docker-compose.multi.yml",
         "nginx_upstream": "app_backends",
         "nginx_conf": "/etc/nginx/sites-available/eo.conf",
@@ -97,7 +103,12 @@ MULTI_SERVER = {
         "private_ips": {
             "prod-app-a": "10.0.0.11",
             "prod-app-b": "10.0.0.12",
+            "prod-app-c": "10.0.0.13",
         },
+        # Slot rotation only. Blue-Green keeps using "apps" (exactly two boxes).
+        "slot_apps": ["prod-app-a", "prod-app-b", "prod-app-c"],
+        "slots_conf_src": "deploy/nginx/nginx-proxy-prod-slots.conf",
+        "slots_install": "deploy/scripts/install-prod-slots-proxy.sh",
         "compose_file": "docker-compose.multi.yml",
         "nginx_upstream": "app_backends",
         "nginx_conf": "/etc/nginx/sites-available/eurobureau.conf",
@@ -141,6 +152,17 @@ ACTIONS = {
         "environment": "dev",
         "no_cache": True,
     },
+    "Rotate slots (Prod)": {
+        "targets": ["prod-proxy", "prod-app-a", "prod-app-b", "prod-app-c", "prod-db"],
+        "special": "slot_rotation",
+        "environment": "prod",
+    },
+    "Rotate slots no cache (Prod)": {
+        "targets": ["prod-proxy", "prod-app-a", "prod-app-b", "prod-app-c", "prod-db"],
+        "special": "slot_rotation",
+        "environment": "prod",
+        "no_cache": True,
+    },
     "Update Fonts (Dev)": {
         "targets": ["dev-app-a", "dev-app-b"],
         "commands": [
@@ -166,7 +188,7 @@ ACTIONS = {
         ],
     },
     "View Logs": {
-        "targets": ["dev-app-a", "dev-app-b", "prod-app-a", "prod-app-b"],
+        "targets": ["dev-app-a", "dev-app-b", "dev-app-c", "prod-app-a", "prod-app-b", "prod-app-c"],
         "special": "stream_logs",
         "command": "cd /opt/euro-office/repo/deploy && docker compose -f docker-compose.multi.yml logs portal -t --tail 100 -f",
     },
@@ -592,6 +614,16 @@ class DeployHelper:
             user = env["user"]
 
             client = self._get_ssh_client(env)
+            with open(nginx_src) as fh:
+                new_text = fh.read()
+            _in, _out, _err = client.exec_command(f"cat {dest_path} 2>/dev/null")
+            live_text = _out.read().decode()
+            if "upstream ds_docs" in live_text and "upstream ds_docs" not in new_text:
+                self._log("✗ The live proxy config uses slots (ds_docs). Uploading this file would replace it "
+                          "with the plain two-box config. Stopping.\n", "error")
+                self._set_status("Refused - proxy uses slots", "red")
+                client.close()
+                return
             sftp = client.open_sftp()
 
             # SCP nginx.conf
@@ -1096,9 +1128,27 @@ class DeployHelper:
         except Exception as e:
             self._log(f"  (image prune skipped: {e})\n", "info")
 
-    def _upgrade_commands(self, topology, environment, compose_file, no_cache=False):
+    @staticmethod
+    def _peer_urls(topology, env_key):
+        """DS_PEER_URLS for the box `env_key`: every app box's DocumentServer, in a stable order.
+
+        The box's OWN entry is the local DocumentServer (http://documentserver:8000), not its
+        private address: a portal container reaches its own box's private IP from Docker's
+        bridge network, which the box firewall (port 80 from the private network only) drops,
+        so each such call sat in a 10 s timeout. Other boxes are reached by private address.
+        """
+        urls = []
+        for key in topology.get("slot_apps", topology["apps"]):
+            if key == env_key:
+                urls.append("http://documentserver:8000")
+            else:
+                urls.append(f"http://{topology['private_ips'][key]}")
+        return ",".join(urls)
+
+    def _upgrade_commands(self, topology, environment, compose_file, no_cache=False, env_key=None):
         """The ordered shell commands that bring one app box to the latest code and images.
-        Shared by Blue-Green and slot rotation so both deploy identically."""
+        Shared by Blue-Green and slot rotation so both deploy identically.
+        `env_key` names the box being upgraded (its own DS_PEER_URLS entry is local)."""
         build_cmd = (
             f"cd /opt/euro-office/repo/deploy && docker compose -f {compose_file} build --no-cache && "
             f"docker compose -f {compose_file} up -d"
@@ -1123,9 +1173,7 @@ class DeployHelper:
             # Every app box's DocumentServer over the private network, so the portal
             # can reach the box holding a document (force-save, drop, forgotten-copy
             # recovery). Derived from the topology, so adding a box needs no .env edit.
-            ("DS_PEER_URLS", ",".join(
-                f"http://{topology['private_ips'][k]}"
-                for k in topology.get("slot_apps", topology["apps"]))),
+            ("DS_PEER_URLS", self._peer_urls(topology, env_key)),
         ]
 
         commands = [
@@ -1288,8 +1336,9 @@ class DeployHelper:
         """Upgrade one box and require DS + portal to come up healthy. True on success."""
         client = self._get_ssh_client(env)
         try:
+            env_key = next((k for k, v in ENVIRONMENTS.items() if v is env), None)
             failed = self._run_upgrade_commands(
-                client, self._upgrade_commands(topology, environment, compose_file, no_cache))
+                client, self._upgrade_commands(topology, environment, compose_file, no_cache, env_key=env_key))
         finally:
             client.close()
         if failed:
@@ -1363,6 +1412,11 @@ class DeployHelper:
             key_by_ip = {ips[k]: k for k in topology["slot_apps"]}
             nginx_conf = topology["nginx_conf"]
             backup = "/root/eo.conf.pre-rotate"
+            unset = [k for k in topology["slot_apps"] if not ENVIRONMENTS[k]["host"]]
+            if unset:
+                self._log(f"  ✗ No public IP set for {unset} in ENVIRONMENTS. Set it first.\n", "error")
+                self._set_status("Failed - host not set", "red")
+                return
 
             self._set_status("Slot rotation in progress...", "orange")
             self._log_header(f"Slot rotation on {environment}")
@@ -1373,8 +1427,8 @@ class DeployHelper:
                 self._set_status("Failed - proxy unreadable", "red")
                 return
             if "eo-editor-gate" not in conf:
-                self._log("  ✗ The proxy still has an older slots config (no rotation hold). "
-                          "Reinstall deploy/nginx/nginx-proxy-dev-slots.conf first.\n", "error")
+                self._log("  ✗ The proxy does not have the slots config with the rotation hold. "
+                          f"Install {topology['slots_conf_src']} with {topology['slots_install']} first.\n", "error")
                 self._set_status("Failed - proxy config out of date", "red")
                 return
             try:
@@ -1520,6 +1574,12 @@ class DeployHelper:
             nginx_content = stdout.read().decode()
             client.close()
 
+            if "upstream ds_docs" in nginx_content:
+                self._log("  ✗ The proxy uses the slots config (ds_docs). Blue-Green would break it. "
+                          "Use 'Rotate slots' instead.\n", "error")
+                self._set_status("Failed - proxy uses slots", "red")
+                return
+
             # Find which servers are NOT commented out
             active_key = None
             idle_key = None
@@ -1562,7 +1622,7 @@ class DeployHelper:
             # Step 1: Upgrade the idle server
             self._log(f"\n→ Upgrading idle server ({idle_env['label']})...\n", "info")
             client = self._get_ssh_client(idle_env)
-            commands = self._upgrade_commands(topology, environment, compose_file, no_cache)
+            commands = self._upgrade_commands(topology, environment, compose_file, no_cache, env_key=idle_key)
             failed_cmd = self._run_upgrade_commands(client, commands)
             client.close()
             if failed_cmd:
@@ -1759,6 +1819,8 @@ class DeployHelper:
             # Step 5: Upgrade the former-active (now idle) server
             self._log(f"\n→ Upgrading {active_env['label']} (now idle)...\n", "info")
             client = self._get_ssh_client(active_env)
+            # Rebuilt for THIS box: its own DS_PEER_URLS entry is its local DocumentServer.
+            commands = self._upgrade_commands(topology, environment, compose_file, no_cache, env_key=active_key)
             failed_cmd = self._run_upgrade_commands(client, commands)
             client.close()
             if failed_cmd:
