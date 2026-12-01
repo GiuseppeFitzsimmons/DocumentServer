@@ -2,26 +2,34 @@
  * Drain this box's DocumentServer: save and close every document open on it, so
  * the deploy helper can swap the box out of its slot without losing edits.
  *
- * Order for each document open here (see .kiro/steering/n-slot-routing.md):
- *   1. force-save and wait until the callback has persisted it
- *   2. mark the session "moved" (so the editor page reloads instead of just
- *      sitting read-only), then drop all editors
- *   3. wait until DS's closing save (callback status 2/4) has cleared the tracked
- *      session key
- * This runs while the slot still points at THIS box, so DS's own callbacks and the
- * portal's fetches of its output all still reach it. Only after every document is
- * closed may the helper swap the slot.
+ * Order for each document tracked as open (see .kiro/steering/n-slot-routing.md):
+ *   1. ask this DS whether it holds a session for the key (`info`); skip if not
+ *   2. force-save and wait until the save has landed (`updated_at` moved), unless
+ *      DS says there is nothing to save
+ *   3. mark the session "moved" (the editor page reloads instead of sitting
+ *      read-only), then drop all editors
+ *   4. wait until this DS no longer holds the session (`info` answers 1, or 0 with
+ *      no users). Re-asking `info` also makes DS resend a pending closing callback
+ *      on a fresh connection.
+ * Step 4 deliberately does NOT wait for DS's closing callback to arrive. On prod
+ * (2026-12-01) that callback went out on a reused keep-alive connection that was
+ * already dead, never reached the proxy, and was only cancelled by DS after its 10
+ * minute callback timeout. A fresh request (the next `info`) went through in 30 ms.
+ * What protects the user's edits is step 2: once the force-save has landed or DS
+ * reports nothing to save, the closing callback carries no new content, so the
+ * session can be ended without it. The tracked key is then cleared here.
  *
- * Documents that belong to other slots are not open on this box's DS: forcesave
- * answers "document key unknown" (1) and they are skipped.
+ * This runs while the slot still points at THIS box. Only after every document is
+ * closed may the helper swap the slot.
  */
 import { pool } from '../db/pool.js';
 import { dsCommand } from './command-service.js';
-import { getActiveDocuments, getActiveDocumentKey, markSessionMoved } from './active-documents.js';
+import { getActiveDocuments, getActiveDocumentKey, markDocumentClosed, markSessionMoved } from './active-documents.js';
 import { waitForSaveConfirmation } from './forcesave.js';
 
-// CommandService error codes, as seen from forcesave on DS 9.4.0 (probed locally):
-//   0 accepted, 1 unknown key (not open on this box), 4 open but nothing to save.
+// CommandService error codes, as seen on DS 9.4.0:
+//   forcesave: 0 accepted, 1 unknown key (not open on this box), 4 open but nothing to save.
+//   info:      0 session exists (with `users`), 1 no session for the key.
 // Code 3 is DS's generic failure; it is NOT "no changes".
 const ERR_NONE = 0;
 const ERR_NOT_HERE = 1;
@@ -41,10 +49,12 @@ export interface DrainResult {
 }
 
 export interface DrainOptions {
-  /** How long to wait for DS's closing save after a drop, per document. */
+  /** How long to wait for DS to end the session after a drop, per document. */
   closeTimeoutMs?: number;
-  /** How long to wait for a force-save callback, per document. */
+  /** How long to wait for a force-save to land, per document. */
   saveTimeoutMs?: number;
+  /** How often to ask DS whether the session is gone. */
+  pollMs?: number;
   maxPasses?: number;
   concurrency?: number;
   log?: (msg: string) => void;
@@ -58,17 +68,33 @@ async function currentUpdatedAt(fileId: string): Promise<Date | null> {
   return rows.length ? new Date(rows[0].updated_at) : null;
 }
 
+/** Does this box's DS hold a session with editors for the key? */
+async function sessionState(documentKey: string): Promise<'open' | 'gone' | 'unknown'> {
+  const info = await dsCommand({ c: 'info', key: documentKey }, 'drain');
+  if (info?.error === ERR_NOT_HERE) return 'gone';
+  if (info?.error === ERR_NONE) return Array.isArray(info.users) && info.users.length === 0 ? 'gone' : 'open';
+  return 'unknown';
+}
+
 async function drainDocument(
   fileId: string,
   documentKey: string,
   opts: Required<Omit<DrainOptions, 'log'>>,
   log: (msg: string) => void
 ): Promise<DrainDocResult> {
-  const before = await currentUpdatedAt(fileId);
+  // 1. Only documents this box actually holds. A tracked key can point at a session
+  //    on another box, or at one that ended without its closing callback.
+  const state = await sessionState(documentKey);
+  if (state === 'gone') {
+    // Nothing open here. If the key's session exists nowhere else either, its tracking is
+    // stale; the portal recovers forgotten copies on open, so clearing nothing here is safe.
+    return { fileId, outcome: 'not-here' };
+  }
 
+  // 2. Save.
+  const before = await currentUpdatedAt(fileId);
   const fs = await dsCommand({ c: 'forcesave', key: documentKey, userdata: 'deploy' }, 'drain');
   if (fs?.error === ERR_NOT_HERE) return { fileId, outcome: 'not-here' };
-
   if (fs?.error === ERR_NONE) {
     if (!before || !(await waitForSaveConfirmation(fileId, before, opts.saveTimeoutMs))) {
       return { fileId, outcome: 'failed', detail: 'force-save was not confirmed in time' };
@@ -78,21 +104,26 @@ async function drainDocument(
   }
   log(`  ${fileId}: saved, dropping editors`);
 
+  // 3. Drop.
   await markSessionMoved(fileId);
   const drop = await dsCommand({ c: 'drop', key: documentKey }, 'drain');
   if (drop?.error !== ERR_NONE) {
     return { fileId, outcome: 'failed', detail: `drop error ${drop?.error}` };
   }
 
-  // DS saves and closes the document after the last editor leaves; the callback
-  // (status 2 or 4) clears the tracked key.
+  // 4. Wait until DS has ended the session (or its closing callback has cleared the key).
   const deadline = Date.now() + opts.closeTimeoutMs;
   while (Date.now() < deadline) {
-    const key = await getActiveDocumentKey(fileId);
-    if (key !== documentKey) return { fileId, outcome: 'closed' };
-    await sleep(1000);
+    await sleep(opts.pollMs);
+    if ((await getActiveDocumentKey(fileId)) !== documentKey) return { fileId, outcome: 'closed' };
+    if ((await sessionState(documentKey)) === 'gone') {
+      // Content is saved (step 2); the closing callback may still be stuck on a dead
+      // connection. End the tracked session ourselves so the next open gets a fresh key.
+      if ((await getActiveDocumentKey(fileId)) === documentKey) await markDocumentClosed(fileId);
+      return { fileId, outcome: 'closed' };
+    }
   }
-  return { fileId, outcome: 'failed', detail: 'closing save callback did not arrive in time' };
+  return { fileId, outcome: 'failed', detail: 'session still open on this box after the drop' };
 }
 
 export async function drainBox(options: DrainOptions = {}): Promise<DrainResult> {
@@ -100,6 +131,7 @@ export async function drainBox(options: DrainOptions = {}): Promise<DrainResult>
   const opts = {
     closeTimeoutMs: options.closeTimeoutMs ?? 120_000,
     saveTimeoutMs: options.saveTimeoutMs ?? 20_000,
+    pollMs: options.pollMs ?? 1000,
     maxPasses: options.maxPasses ?? 4,
     concurrency: options.concurrency ?? 5,
   };
