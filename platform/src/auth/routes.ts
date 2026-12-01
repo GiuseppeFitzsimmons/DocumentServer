@@ -12,11 +12,10 @@ const loginSchema = z.object({
 });
 
 authRouter.post('/register', (_req, res) => {
-  // Self-serve account creation is disabled during the invite-only beta. New
-  // users come in via the /register beta-signup form + manual approval
-  // (beta:approve). This JSON endpoint previously created accounts directly,
-  // bypassing that gate — keep it closed until public signup opens.
-  res.status(403).json({ error: 'Registration is invite-only during beta.' });
+  // Accounts are created through the /register form only (it applies the terms checkbox,
+  // the disposable-email block, the rate limit and the referral lock). This JSON endpoint
+  // stays closed so there is one way in.
+  res.status(404).json({ error: 'Use the sign-up form at /register.' });
 });
 
 authRouter.post('/login', async (req, res) => {

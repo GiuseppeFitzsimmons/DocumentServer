@@ -26,7 +26,7 @@ runcmd:
   - systemctl enable redis-server
   - systemctl enable postgresql
 
-  # Install Node.js for scheduled jobs (nightly backup, disposable email refresh)
+  # Install Node.js for scheduled jobs on this box
   - curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
   - apt-get install -y nodejs git
 
@@ -56,9 +56,10 @@ runcmd:
     SESSION_SECRET=${session_secret}
     ENVEOF
 
-  # Nightly backup email cron (00:05 UTC daily)
-  - echo '5 0 * * * root cd /opt/euro-office/repo/platform && env $(cat /opt/euro-office/jobs.env | xargs) node dist/jobs/nightly-backup.js >> /var/log/nightly-backup.log 2>&1' > /etc/cron.d/euro-office-nightly-backup
-  - chmod 644 /etc/cron.d/euro-office-nightly-backup
+  # The nightly backup email runs on the app boxes only (cron in cloud-init-app.yaml; the job
+  # claims each night in Redis, so exactly one box sends). Never schedule it here as well:
+  # every extra copy sent users a duplicate email.
+  - rm -f /etc/cron.d/euro-office-nightly-backup
 
   # Weekly disposable email refresh
   - echo '30 4 * * 0 root /opt/euro-office/repo/deploy/scripts/refresh-disposable-emails.sh >> /var/log/disposable-emails-refresh.log 2>&1' > /etc/cron.d/euro-office-disposable-refresh

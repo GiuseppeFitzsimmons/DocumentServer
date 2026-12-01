@@ -1,6 +1,7 @@
 #!/bin/bash
 # Setup scheduled jobs on the DB server.
-# Uploads just the compiled platform code needed for the nightly backup job.
+# Uploads the compiled platform code and the disposable-email refresh job. The nightly
+# backup email is NOT scheduled here: it runs on the app boxes.
 #
 # Usage (from your local machine, at repo root):
 #   ./deploy/scripts/setup-db-jobs.sh <db-host> [prod|dev]
@@ -68,11 +69,9 @@ echo "[5/5] Configuring cron jobs..."
 ssh "root@${DB_HOST}" "chmod +x /opt/euro-office/scripts/refresh-disposable-emails.sh"
 
 ssh "root@${DB_HOST}" bash -c "'
-# Nightly backup email (03:00 UTC daily)
-cat > /etc/cron.d/euro-office-nightly-backup << EOF
-0 3 * * * root cd /opt/euro-office/platform && env \\\$(cat /opt/euro-office/jobs.env | grep -v \"^#\" | grep -v \"^\\\$\" | xargs) node dist/jobs/nightly-backup.js >> /var/log/nightly-backup.log 2>&1
-EOF
-chmod 644 /etc/cron.d/euro-office-nightly-backup
+# The nightly backup email runs on the app boxes only (one sender per night, claimed in
+# Redis). Remove any copy an older version of this script installed here.
+rm -f /etc/cron.d/euro-office-nightly-backup
 
 # Disposable email refresh (weekly Sunday 04:30)
 cat > /etc/cron.d/euro-office-disposable-refresh << EOF
@@ -87,5 +86,3 @@ echo "=== Done ==="
 echo "Verify jobs.env exists:"
 ssh "root@${DB_HOST}" "[ -f /opt/euro-office/jobs.env ] && echo '  ✓ jobs.env found' || echo '  ✗ jobs.env MISSING — create it from deploy/scripts/db-jobs.env.example and scp it to /opt/euro-office/jobs.env'"
 echo ""
-echo "Test nightly backup manually with:"
-echo "  ssh root@${DB_HOST} 'cd /opt/euro-office/platform && env \$(grep -v \"^#\" /opt/euro-office/jobs.env | grep -v \"^\$\" | xargs) node dist/jobs/nightly-backup.js'"

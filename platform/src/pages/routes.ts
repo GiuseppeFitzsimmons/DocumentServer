@@ -6,13 +6,10 @@ import { hashPassword, verifyPassword } from '../auth/password.js';
 import { generateTempPassword } from '../auth/temp-password.js';
 import { sendEmail } from '../email.js';
 import { isDisposableEmail } from '../auth/disposable-email.js';
+import { createAccount } from '../auth/create-account.js';
+import rateLimit from 'express-rate-limit';
 
 export const pageRouter = Router();
-
-const registerSchema = z.object({
-  email: z.string().email(),
-  displayName: z.string().min(1).max(100),
-});
 
 const loginSchema = z.object({
   email: z.string().email(),
@@ -42,7 +39,7 @@ pageRouter.post('/login', async (req, res) => {
   }
 
   const { password } = parsed.data;
-  // Emails are stored lowercased (signup/beta-approve normalise them), but the
+  // Emails are stored lowercased (signup and beta-approve normalise them), but the
   // users.email column is case-sensitive TEXT. Normalise the login input too so
   // "Foo@Bar.com" matches the stored "foo@bar.com".
   const email = parsed.data.email.trim().toLowerCase();
@@ -89,7 +86,7 @@ pageRouter.get('/register', (req, res) => {
   // reward is scoped to that address). The token is stashed in the session by
   // the /r/:token landing route below.
   const referralEmail = req.session.referralEmail || null;
-  res.render('register', { title: 'Request beta access', error: null, success: null, referralEmail });
+  res.render('register', { title: 'Create your account', error: null, success: null, referralEmail });
 });
 
 // Referral invite landing: validate the token, remember the scoped email, and
@@ -99,7 +96,7 @@ pageRouter.get('/r/:token', async (req, res) => {
   const invite = await lookupInvite(req.params.token);
   if (!invite) {
     res.render('register', {
-      title: 'Request beta access',
+      title: 'Create your account',
       error: 'This invite link is invalid or has already been used.',
       success: null,
       referralEmail: null,
@@ -110,7 +107,23 @@ pageRouter.get('/r/:token', async (req, res) => {
   res.redirect('/register');
 });
 
-pageRouter.post('/register', async (req, res) => {
+// Each signup sends an email, so keep it tight per client IP (same limit as /alli).
+const registerLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  max: 10,
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: (req, res) => {
+    res.status(429).render('register', {
+      title: 'Create your account',
+      error: 'Too many attempts. Please try again later.',
+      success: null,
+      referralEmail: req.session.referralEmail || null,
+    });
+  },
+});
+
+pageRouter.post('/register', registerLimiter, async (req, res) => {
   if (req.session.userId) {
     res.redirect('/');
     return;
@@ -118,58 +131,56 @@ pageRouter.post('/register', async (req, res) => {
 
   const schema = z.object({
     email: z.string().email(),
-    displayName: z.string().min(1).max(100),
-    reason: z.string().max(1000).default(''),
+    displayName: z.string().trim().min(1).max(100),
     // Checkbox posts "yes" when ticked, absent otherwise. Must be accepted.
     agreeTerms: z.literal('yes'),
   });
 
   const referralEmail = req.session.referralEmail || null;
+  const render = (error: string | null, success: string | null, keepReferral = true) =>
+    res.render('register', { title: 'Create your account', error, success, referralEmail: keepReferral ? referralEmail : null });
 
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
     const agreeMissing = parsed.error.issues.some(i => i.path[0] === 'agreeTerms');
-    res.render('register', {
-      title: 'Request beta access',
-      error: agreeMissing
-        ? 'You must agree to the Terms & Conditions to request access.'
-        : 'Please fill in a valid email and name.',
-      success: null,
-      referralEmail,
-    });
+    render(agreeMissing
+      ? 'You must agree to the Terms & Conditions to create an account.'
+      : 'Please fill in a valid email and name.', null);
     return;
   }
 
-  const { email, displayName, reason } = parsed.data;
+  const { email, displayName } = parsed.data;
   // When arriving via a referral link the signup email is locked to the invited
   // address so the reward stays scoped. Ignore any tampered form value.
   const emailLower = (referralEmail || email).trim().toLowerCase();
 
   if (isDisposableEmail(emailLower)) {
-    res.render('register', { title: 'Request beta access', error: 'Disposable email addresses are not accepted.', success: null, referralEmail });
+    render('Disposable email addresses are not accepted.', null);
     return;
   }
 
   try {
-    // Check if already a registered user
     const existingUser = await pool.query('SELECT id FROM users WHERE email = $1', [emailLower]);
     if (existingUser.rows.length > 0) {
-      res.render('register', { title: 'Request beta access', error: null, success: 'An account with this email already exists. Try signing in.', referralEmail: null });
+      render(null, 'An account with this email already exists. Try signing in.', false);
       return;
     }
 
-    // Upsert: if they already submitted, update their info
-    await pool.query(
-      `INSERT INTO beta_signups (email, display_name, reason)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (email) DO UPDATE SET display_name = $2, reason = $3`,
-      [emailLower, displayName.trim(), reason.trim()]
-    );
+    const result = await createAccount({ email: emailLower, displayName });
+    if (result.status === 'exists') {
+      render(null, 'An account with this email already exists. Try signing in.', false);
+      return;
+    }
+    delete req.session.referralEmail;
 
-    res.render('register', { title: 'Request beta access', error: null, success: 'Thanks for signing up! We\'ll review your request and get back to you shortly.', referralEmail: null });
+    if (!result.emailSent) {
+      render('Your account was created, but we could not send the email with your password. Please contact support.', null, false);
+      return;
+    }
+    render(null, 'Account created! Check your email for your temporary password, then sign in.', false);
   } catch (err) {
-    console.error('Beta signup error:', err);
-    res.render('register', { title: 'Request beta access', error: 'Something went wrong. Please try again.', success: null, referralEmail });
+    console.error('Signup error:', err);
+    render('Something went wrong. Please try again.', null);
   }
 });
 

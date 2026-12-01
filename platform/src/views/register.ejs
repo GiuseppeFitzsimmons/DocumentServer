@@ -1,4 +1,4 @@
-<h1>Request beta access</h1>
+<h1>Create your account</h1>
 <% if (error) { %>
   <div class="error"><%= error %></div>
 <% } %>
@@ -8,7 +8,7 @@
 <% if (typeof referralEmail !== 'undefined' && referralEmail) { %>
   <div class="success" style="margin-bottom:16px;">You've been invited by a friend! Sign up with this email and you'll both get a free, permanent 10&nbsp;MB storage boost.</div>
 <% } %>
-<p style="font-size:14px;color:#555;margin:0 0 20px;line-height:1.6;">EuroBureau is in closed beta. Fill in your details below and we'll get back to you shortly.</p>
+<p style="font-size:14px;color:#555;margin:0 0 20px;line-height:1.6;">Enter your name and email. We'll email you a temporary password to sign in with.</p>
 <form method="POST" action="/register">
   <div class="form-group">
     <label for="displayName">Name</label>
@@ -20,17 +20,13 @@
       value="<%= (typeof referralEmail !== 'undefined' && referralEmail) ? referralEmail : '' %>"
       <%= (typeof referralEmail !== 'undefined' && referralEmail) ? 'readonly' : '' %> />
   </div>
-  <div class="form-group">
-    <label for="reason">Tell us briefly why you'd like access <span style="color:#999;font-weight:normal;">(optional)</span></label>
-    <textarea id="reason" name="reason" maxlength="1000" rows="3" style="width:100%;padding:8px 10px;border:1px solid #ddd;border-radius:3px;font-family:inherit;font-size:14px;resize:vertical;"></textarea>
-  </div>
   <div class="form-group form-check">
     <label class="checkbox-label">
       <input type="checkbox" id="agreeTerms" name="agreeTerms" value="yes" required />
       <span>I agree to the <a href="/terms" target="_blank" rel="noopener">Terms &amp; Conditions</a>.</span>
     </label>
   </div>
-  <button type="submit" class="btn">Request access</button>
+  <button type="submit" class="btn">Create account</button>
 </form>
 <% } %>
 <div class="link">

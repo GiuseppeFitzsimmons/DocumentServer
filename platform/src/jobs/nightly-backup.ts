@@ -2,18 +2,48 @@
  * Nightly backup job
  *
  * Sends an email to each user who has nightly_backup enabled,
- * containing all their files modified since midnight (UTC) as attachments.
+ * containing all their files modified yesterday (UTC) as attachments.
  *
  * Designed to be run via: node dist/jobs/nightly-backup.js
+ *
+ * Runs from cron on EVERY app box (they are interchangeable slots), so the job claims the night
+ * in Redis first and only the first box to claim it sends. Each user is also claimed separately,
+ * so a box that crashes halfway through cannot have the rest re-sent by another, and a rerun
+ * the same night (by hand, or a second cron) sends nothing twice.
  */
 
 import 'dotenv/config';
+import { hostname } from 'os';
+import Redis from 'ioredis';
+import { config } from '../config.js';
 import { pool } from '../db/pool.js';
 import { sendEmail } from '../email.js';
 import * as storage from '../storage/s3.js';
 
-async function run() {
+/** Long enough to outlive the night it covers; short enough that the keys clean themselves up. */
+const CLAIM_TTL_SECONDS = 3 * 24 * 60 * 60;
+
+/** The UTC day whose edits a run covers, as YYYY-MM-DD. */
+export function backupDay(now: Date): string {
+  return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 1)).toISOString().slice(0, 10);
+}
+
+/** SET NX: true for exactly one caller per key until it expires. */
+async function claim(redis: Redis, key: string, owner: string): Promise<boolean> {
+  return (await redis.set(key, owner, 'EX', CLAIM_TTL_SECONDS, 'NX')) === 'OK';
+}
+
+export async function run(now: Date = new Date(), redis: Redis = new Redis(config.REDIS_URL)): Promise<void> {
   console.log('[nightly-backup] Starting...');
+  const day = backupDay(now);
+  const owner = `${hostname()}:${process.pid}`;
+
+  if (!(await claim(redis, `nightly_backup:run:${day}`, owner))) {
+    const holder = await redis.get(`nightly_backup:run:${day}`);
+    console.log(`[nightly-backup] ${day} already claimed by ${holder}. Nothing to do.`);
+    return;
+  }
+  console.log(`[nightly-backup] ${day} claimed by ${owner}.`);
 
   // Get all users with nightly backup enabled
   const usersResult = await pool.query(
@@ -22,13 +52,12 @@ async function run() {
 
   if (usersResult.rows.length === 0) {
     console.log('[nightly-backup] No users opted in. Done.');
-    process.exit(0);
+    return;
   }
 
-  // Get midnight UTC yesterday (since the job runs just after midnight, we want yesterday's edits)
-  const now = new Date();
-  const yesterday = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 1));
-  const today = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  // Yesterday (UTC): the job runs just after midnight, so this is the day that just ended.
+  const yesterday = new Date(`${day}T00:00:00.000Z`);
+  const today = new Date(yesterday.getTime() + 24 * 60 * 60 * 1000);
 
   for (const user of usersResult.rows) {
     try {
@@ -40,6 +69,12 @@ async function run() {
 
       if (filesResult.rows.length === 0) {
         console.log(`[nightly-backup] ${user.email}: no modified files, skipping.`);
+        continue;
+      }
+
+      // One email per user per night, whichever box or run gets here first.
+      if (!(await claim(redis, `nightly_backup:user:${day}:${user.id}`, owner))) {
+        console.log(`[nightly-backup] ${user.email}: already sent for ${day}, skipping.`);
         continue;
       }
 
@@ -72,6 +107,7 @@ async function run() {
         year: 'numeric',
         month: 'long',
         day: 'numeric',
+        timeZone: 'UTC',
       });
 
       await sendEmail({
@@ -100,10 +136,14 @@ async function run() {
   }
 
   console.log('[nightly-backup] Done.');
-  process.exit(0);
 }
 
-run().catch((err) => {
-  console.error('[nightly-backup] Fatal error:', err);
-  process.exit(1);
-});
+// Run when executed directly (cron), not when imported by tests.
+if (process.argv[1] && /nightly-backup\.(js|ts)$/.test(process.argv[1])) {
+  run()
+    .then(() => process.exit(0))
+    .catch((err) => {
+      console.error('[nightly-backup] Fatal error:', err);
+      process.exit(1);
+    });
+}
