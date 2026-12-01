@@ -10,10 +10,16 @@ import { normalizeDocxStyles } from './docx-style-normalizer.js';
 import { getShare, deleteSharesForFile } from '../sharing/service.js';
 import * as versionRepo from '../versions/repository.js';
 import { pool } from '../db/pool.js';
-import { getAccountUsage, checkQuota } from './quota.js';
+import { getAccountUsage, checkQuota, getMaxFileBytes } from './quota.js';
+import { maxFileBytesAnyPlan } from '../membership/plans.js';
 
-// Must match the callback handler's MAX_SAVE_SIZE_BYTES
-const MAX_FILE_SIZE = 2 * 1024 * 1024; // 2mb
+// Transport-level cap (largest any plan allows). The per-user plan cap is
+// checked in the handlers via getMaxFileBytes.
+const MAX_FILE_SIZE = maxFileBytesAnyPlan();
+
+function tooLargeMessage(limit: number): string {
+  return `File too large. Maximum size for your plan is ${Math.round(limit / (1024 * 1024))} MB`;
+}
 
 // Allowed MIME types for upload
 const ALLOWED_MIME_TYPES = new Set([
@@ -51,7 +57,7 @@ folderRouter.use(requireAuth);
 fileRouter.post('/upload', (req, res, next) => {
   upload.single('file')(req, res, (err) => {
     if (err && err instanceof multer.MulterError && err.code === 'LIMIT_FILE_SIZE') {
-      res.status(413).json({ error: `File too large. Maximum size is ${Math.round(MAX_FILE_SIZE / 1024)} KB` });
+      res.status(413).json({ error: tooLargeMessage(MAX_FILE_SIZE) });
       return;
     }
     if (err) {
@@ -64,6 +70,12 @@ fileRouter.post('/upload', (req, res, next) => {
   try {
     if (!req.file) {
       res.status(400).json({ error: 'No file provided' });
+      return;
+    }
+
+    const planMax = await getMaxFileBytes(req.session.userId!);
+    if (req.file.buffer.length > planMax) {
+      res.status(413).json({ error: tooLargeMessage(planMax) });
       return;
     }
 
@@ -239,8 +251,9 @@ fileRouter.post('/saveas', async (req, res) => {
 
     // Enforce per-file and account quota. Save-As creates a NEW file, so it
     // previously bypassed both checks entirely.
-    if (buffer.length > MAX_FILE_SIZE) {
-      res.status(413).json({ error: `File too large. Maximum size is ${Math.round(MAX_FILE_SIZE / 1024)} KB` });
+    const saveAsMax = await getMaxFileBytes(userId);
+    if (buffer.length > saveAsMax) {
+      res.status(413).json({ error: tooLargeMessage(saveAsMax) });
       return;
     }
     const saveAsCheck = await checkQuota(userId, buffer.length);

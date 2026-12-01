@@ -1,5 +1,5 @@
 import { pool } from '../db/pool.js';
-import { planBaseBytes } from '../membership/plans.js';
+import { planBaseBytes, planMaxFileBytes } from '../membership/plans.js';
 
 // Default account storage limit (10 MB) for users without an explicit override.
 // Per-user limits live in users.storage_limit_bytes; this is the fallback used
@@ -103,4 +103,10 @@ export async function checkQuota(
     quota,
     projectedBytes,
   };
+}
+
+/** Per-file size cap for a user, from their current plan. */
+export async function getMaxFileBytes(userId: string): Promise<number> {
+  const { rows } = await pool.query('SELECT plan FROM users WHERE id = $1', [userId]);
+  return planMaxFileBytes(rows[0]?.plan);
 }

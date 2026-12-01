@@ -5,7 +5,7 @@ import { config } from '../config.js';
 import * as storage from '../storage/s3.js';
 import * as metadata from '../storage/metadata.js';
 import * as versionRepo from '../versions/repository.js';
-import { checkQuota } from '../storage/quota.js';
+import { checkQuota, getMaxFileBytes } from '../storage/quota.js';
 import { markDocumentClosed, isDocumentKeyRetired, wasSessionMoved } from './active-documents.js';
 import { notifySaveComplete } from './save-events.js';
 import { setSaveStatus, clearSaveStatus, getSaveStatus } from './save-status.js';
@@ -13,10 +13,8 @@ import path from 'path';
 
 export const callbackRouter = Router();
 
-// Maximum file size allowed for saves
-const MAX_SAVE_SIZE_BYTES = 2 * 1024 * 1024;
-// Warning threshold
-const WARN_SIZE_BYTES = 1600 * 1024;
+// Warn when a save reaches this fraction of the plan's per-file cap
+const WARN_FRACTION = 0.8;
 
 export interface CallbackPayload {
   status: number;
@@ -129,7 +127,10 @@ export async function applyDocumentSave(
   buffer: Buffer,
   payload: Pick<CallbackPayload, 'actions' | 'changesurl' | 'history'>
 ): Promise<SaveOutcome> {
-  // Reject save if file exceeds size limit
+  const MAX_SAVE_SIZE_BYTES = await getMaxFileBytes(file.userId);
+  const WARN_SIZE_BYTES = MAX_SAVE_SIZE_BYTES * WARN_FRACTION;
+
+  // Reject save if file exceeds the owner's plan size limit
   if (buffer.length > MAX_SAVE_SIZE_BYTES) {
     console.warn('Save rejected: file exceeds size limit', {
       fileId: file.id,

@@ -509,6 +509,24 @@
       }
     }
 
+    async function handleCreateInFolder(type, folderId) {
+      try {
+        var result = await FileManagerAPI.createDocument(type, folderId);
+        maybeWarnQuota(result.quota);
+        window.open('/editor/' + result.id, '_blank');
+        var data = await FileManagerAPI.listFolder(folderId);
+        fileTreeCache.set(folderId, data);
+        expandedFolders.add(folderId);
+        renderFileTree();
+      } catch (err) {
+        if (err.status === 413) {
+          showStorageModal(err.quota, 'full');
+        } else {
+          showError(err.message || 'Failed to create document');
+        }
+      }
+    }
+
     // ========================================
     // Recent Documents Section
     // ========================================
@@ -855,6 +873,16 @@
       menu.style.top = e.clientY + 'px';
       menu.style.left = e.clientX + 'px';
       menu.style.zIndex = '1000';
+
+      if (type === 'folder') {
+        [['docx', 'New document'], ['xlsx', 'New spreadsheet']].forEach(function(t) {
+          var newBtn = document.createElement('button');
+          newBtn.className = 'context-menu-item';
+          newBtn.textContent = t[1];
+          newBtn.onclick = function() { closeTreeContextMenu(); handleCreateInFolder(t[0], id); };
+          menu.appendChild(newBtn);
+        });
+      }
 
       var renameBtn = document.createElement('button');
       renameBtn.className = 'context-menu-item';
