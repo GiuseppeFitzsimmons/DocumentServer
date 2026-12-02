@@ -49,7 +49,11 @@ write_files:
       DATABASE_URL=postgres://portal:${db_password}@${db_host}:5432/portal
       REDIS_URL=redis://${redis_host}:6379
       DS_URL=https://${domain}
-      PLATFORM_BASE_URL=https://${domain}
+      # Base URL DocumentServer uses to reach the portal (save callbacks, file and
+      # version downloads). This box's own nginx, NOT the public proxy: callbacks
+      # through the proxy sometimes hung 10 minutes on prod-app-a ("cannot be saved").
+      # Browser-facing links use PUBLIC_BASE_URL.
+      PLATFORM_BASE_URL=http://nginx:80
       PUBLIC_BASE_URL=https://${domain}
       STORAGE_BACKEND=s3
       OVH_S3_ENDPOINT=${s3_endpoint}

@@ -65,7 +65,7 @@ ENVIRONMENTS = {
         "label": "Prod App B",
     },
     "prod-app-c": {
-        "host": "",  # public IP of the third prod box: set when it is provisioned
+        "host": "62.129.141.120",
         "user": "root",
         "label": "Prod App C",
     },
@@ -95,6 +95,10 @@ MULTI_SERVER = {
         "nginx_upstream": "app_backends",
         "nginx_conf": "/etc/nginx/sites-available/eo.conf",
         "tfvars": "infra/dev/terraform.tfvars",
+        # App boxes resolve the public hostname to the proxy's private address (see
+        # extra_hosts in docker-compose.multi.yml).
+        "public_host": "dev.eurobureau.eu",
+        "proxy_private_ip": "10.0.1.1",
     },
     "prod": {
         "proxy": "prod-proxy",
@@ -113,6 +117,10 @@ MULTI_SERVER = {
         "nginx_upstream": "app_backends",
         "nginx_conf": "/etc/nginx/sites-available/eurobureau.conf",
         "tfvars": "infra/prod/terraform.tfvars",
+        # App boxes resolve the public hostname to the proxy's private address (see
+        # extra_hosts in docker-compose.multi.yml).
+        "public_host": "eurobureau.eu",
+        "proxy_private_ip": "10.0.0.2",
     },
 }
 
@@ -1174,6 +1182,10 @@ class DeployHelper:
             # can reach the box holding a document (force-save, drop, forgotten-copy
             # recovery). Derived from the topology, so adding a box needs no .env edit.
             ("DS_PEER_URLS", self._peer_urls(topology, env_key)),
+            # Server-side traffic to the public hostname goes to the proxy over the private
+            # network (extra_hosts in docker-compose.multi.yml).
+            ("PUBLIC_HOST", topology["public_host"]),
+            ("PROXY_PRIVATE_IP", topology["proxy_private_ip"]),
         ]
 
         commands = [
