@@ -43,6 +43,13 @@ services:
       OVH_S3_ACCESS_KEY: ${OVH_S3_ACCESS_KEY}
       OVH_S3_SECRET_KEY: ${OVH_S3_SECRET_KEY}
       OVH_S3_REGION: ${OVH_S3_REGION:-eu-west-par}
+    # Server-side requests to the public hostname (save-file downloads, callbacks to
+    # PUBLIC_BASE_URL) go to the proxy's PRIVATE address, not its public IP. On prod,
+    # connections from app-a to the proxy's public IP were intermittently answered by the
+    # provider gateway and then black-holed (pcap 2026-12-02), hanging saves for 10 minutes.
+    # Same hostname, so TLS still verifies. Unset vars fall back to a no-op mapping.
+    extra_hosts:
+      - "${PUBLIC_HOST:-public-host.invalid}:${PROXY_PRIVATE_IP:-127.0.0.1}"
     volumes:
       - ./data/disposable-domains.txt:/app/data/disposable-domains.txt:ro
       - ../fonts:/data/fonts:ro
@@ -62,5 +69,8 @@ services:
       # deterministic for a fixed set, so restarts don't reshuffle it. Font
       # updates = git pull fonts + restart documentserver (no image rebuild).
       GENERATE_FONTS: "true"
+    # See the portal service: the public hostname resolves to the proxy's private address.
+    extra_hosts:
+      - "${PUBLIC_HOST:-public-host.invalid}:${PROXY_PRIVATE_IP:-127.0.0.1}"
     volumes:
       - ../fonts:/var/www/onlyoffice/documentserver/core-fonts/custom:ro
