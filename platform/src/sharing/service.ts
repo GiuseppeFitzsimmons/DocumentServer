@@ -1,6 +1,7 @@
 import { pool } from '../db/pool.js';
 import { sendEmail } from '../email.js';
 import { config } from '../config.js';
+import { publishUserEvent } from '../events/user-events.js';
 
 // User-facing base URL for links in emails. PLATFORM_BASE_URL is the internal
 // origin (e.g. http://nginx:80 in prod), useless in an email; PUBLIC_BASE_URL
@@ -144,6 +145,8 @@ export async function createShare(
   );
 
   const share = mapShareRow(rows[0]);
+
+  publishUserEvent(inviteeId, { type: 'share.created', fileName });
 
   // Notify the invitee by email (best-effort: a mail failure must never break
   // sharing — the share is already persisted at this point).
@@ -320,13 +323,15 @@ export async function updateSharePermissions(
     ]
   );
 
+  publishUserEvent(shareResult.rows[0].invitee_id as string, { type: 'share.updated' });
+
   return mapShareRow(rows[0]);
 }
 
 export async function revokeShare(shareId: string, ownerId: string): Promise<void> {
   // Verify the share exists and ownership
   const shareResult = await pool.query(
-    'SELECT owner_id FROM file_shares WHERE id = $1',
+    'SELECT owner_id, invitee_id FROM file_shares WHERE id = $1',
     [shareId]
   );
   if (shareResult.rows.length === 0) {
@@ -337,6 +342,7 @@ export async function revokeShare(shareId: string, ownerId: string): Promise<voi
   }
 
   await pool.query('DELETE FROM file_shares WHERE id = $1', [shareId]);
+  publishUserEvent(shareResult.rows[0].invitee_id as string, { type: 'share.revoked' });
 }
 
 export async function deleteSharesForFile(fileId: string): Promise<void> {
@@ -344,13 +350,14 @@ export async function deleteSharesForFile(fileId: string): Promise<void> {
 }
 
 export async function leaveShare(fileId: string, inviteeId: string): Promise<void> {
-  const { rowCount } = await pool.query(
-    'DELETE FROM file_shares WHERE file_id = $1 AND invitee_id = $2',
+  const { rows } = await pool.query(
+    'DELETE FROM file_shares WHERE file_id = $1 AND invitee_id = $2 RETURNING owner_id',
     [fileId, inviteeId]
   );
-  if (rowCount === 0) {
+  if (rows.length === 0) {
     throw createError('Share not found', 404);
   }
+  publishUserEvent(rows[0].owner_id as string, { type: 'share.left' });
 }
 
 export interface ShareUserEntry {

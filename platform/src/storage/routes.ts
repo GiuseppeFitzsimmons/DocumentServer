@@ -10,6 +10,8 @@ import { normalizeDocxStyles } from './docx-style-normalizer.js';
 import { getShare, deleteSharesForFile } from '../sharing/service.js';
 import * as versionRepo from '../versions/repository.js';
 import { pool } from '../db/pool.js';
+import { getActiveDocumentKey } from '../ds/active-documents.js';
+import { dsCommandForDocument } from '../ds/command-service.js';
 import { getAccountUsage, checkQuota, getMaxFileBytes } from './quota.js';
 import { maxFileBytesAnyPlan } from '../membership/plans.js';
 
@@ -376,6 +378,23 @@ fileRouter.patch('/:id', async (req, res) => {
     }
 
     const updated = await metadata.updateFile(file.id, updates);
+
+    // The open editor keeps the title it was loaded with and uses it for exports
+    // ("Download as"). Tell DocumentServer about the rename so it updates every open
+    // editor. Best-effort: the rename itself is already saved.
+    if (updates.name && updated) {
+      void (async () => {
+        try {
+          const key = await getActiveDocumentKey(file.id);
+          if (key) {
+            await dsCommandForDocument({ c: 'meta', key, meta: { title: updated.name } }, 'rename');
+          }
+        } catch (err) {
+          console.warn('[rename] DS meta update failed:', String(err));
+        }
+      })();
+    }
+
     res.json(updated);
   } catch (err) {
     console.error('File update error:', err);

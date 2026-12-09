@@ -8,6 +8,11 @@ vi.mock('../../db/pool.js', () => ({
   },
 }));
 
+// Keep Redis out of unit tests.
+vi.mock('../../events/user-events.js', () => ({
+  publishUserEvent: vi.fn(),
+}));
+
 // Mock email so the best-effort share-notification send is a no-op.
 vi.mock('../../email.js', () => ({
   sendEmail: vi.fn().mockResolvedValue(undefined),

@@ -21,6 +21,7 @@ import { serveRouter } from './ds/serve.js';
 import { callbackRouter } from './ds/callback.js';
 import { forceSaveRouter } from './ds/forcesave.js';
 import { startSaveEvents } from './ds/save-events.js';
+import { eventsRouter, startUserEvents } from './events/user-events.js';
 import { versionRouter } from './versions/routes.js';
 import { exportRouter, internalExportRouter } from './export/routes.js';
 import { editorRouter } from './pages/editor.js';
@@ -125,6 +126,9 @@ app.use('/api/folders', folderRouter);
 // Sharing API
 app.use('/api/shares', sharingRouter);
 
+// Live per-user events (SSE)
+app.use('/api/events', eventsRouter);
+
 // Users API
 app.use('/api/users', usersRouter);
 
@@ -214,6 +218,7 @@ app.use('/example', requireAuth, createProxyMiddleware({
 app.use('/', landingRouter);
 
 startSaveEvents();
+startUserEvents();
 
 app.listen(config.PORT, () => {
   console.log(`Portal running on port ${config.PORT}`);

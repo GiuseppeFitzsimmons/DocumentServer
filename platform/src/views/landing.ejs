@@ -1621,7 +1621,30 @@
       initFileTree();
       loadSharedFiles();
       loadFontPreferences();
+      initLiveEvents();
     })();
+
+    // Live updates (SSE). EventSource reconnects by itself; on every reconnect we
+    // refetch, because events sent while the stream was down are not replayed.
+    function initLiveEvents() {
+      if (!window.EventSource) return;
+      var es = new EventSource('/api/events');
+      var opened = false;
+      es.onopen = function() {
+        if (opened) loadSharedFiles();
+        opened = true;
+      };
+      es.onmessage = function(e) {
+        var ev;
+        try { ev = JSON.parse(e.data); } catch (_) { return; }
+        if (ev.type === 'share.created') {
+          loadSharedFiles();
+          showToast(ev.fileName ? '"' + ev.fileName + '" was shared with you' : 'A document was shared with you', 'success');
+        } else if (ev.type === 'share.updated' || ev.type === 'share.revoked') {
+          loadSharedFiles();
+        }
+      };
+    }
   </script>
 
   <!-- Support & FAQ Widget -->

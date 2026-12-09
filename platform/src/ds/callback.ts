@@ -1,6 +1,5 @@
 import { Router } from 'express';
 import jwt from 'jsonwebtoken';
-import { Readable } from 'stream';
 import { config } from '../config.js';
 import * as storage from '../storage/s3.js';
 import * as metadata from '../storage/metadata.js';
@@ -9,6 +8,7 @@ import { checkQuota, getMaxFileBytes } from '../storage/quota.js';
 import { markDocumentClosed, isDocumentKeyRetired, wasSessionMoved } from './active-documents.js';
 import { notifySaveComplete } from './save-events.js';
 import { setSaveStatus, clearSaveStatus, getSaveStatus } from './save-status.js';
+import { fetchBufferWithRetry, DownloadError } from './fetch-retry.js';
 import path from 'path';
 
 export const callbackRouter = Router();
@@ -66,18 +66,11 @@ export async function archiveCurrentVersion(
 
   if (payload.changesurl) {
     try {
-      const diffResponse = await fetch(payload.changesurl);
-      if (diffResponse.ok && diffResponse.body) {
-        const diffStream = Readable.fromWeb(diffResponse.body as any);
-        const diffChunks: Buffer[] = [];
-        for await (const chunk of diffStream) {
-          diffChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-        }
-        const diffBuffer = Buffer.concat(diffChunks);
-        const diffKey = `${file.userId}/${file.id}/versions/${nextVersion}.diff.zip`;
-        await storage.upload(diffKey, diffBuffer, 'application/zip');
-        changesS3Key = diffKey;
-      }
+      // Optional (version diff view only), so a failure here never blocks the save.
+      const diffBuffer = await fetchBufferWithRetry(payload.changesurl);
+      const diffKey = `${file.userId}/${file.id}/versions/${nextVersion}.diff.zip`;
+      await storage.upload(diffKey, diffBuffer, 'application/zip');
+      changesS3Key = diffKey;
     } catch (err) {
       console.error('Failed to download diff zip from changesurl', { fileId: file.id, err });
       changesS3Key = null;
@@ -270,28 +263,24 @@ callbackRouter.post('/', async (req, res) => {
     // version (which uploads a blob + inserts a file_versions row) must not
     // happen for a save we are going to reject — otherwise every rejected
     // attempt would still write a version blob to storage.
-    const response = await fetch(payload.url);
-    if (!response.ok || !response.body) {
+    // Each attempt is time-limited and transient failures are retried, so a
+    // connection lost in the network cannot hang the save (see fetch-retry.ts).
+    let buffer: Buffer;
+    try {
+      buffer = await fetchBufferWithRetry(payload.url);
+    } catch (err) {
+      const e = err as DownloadError;
       console.error('Failed to download from DS URL', {
         fileId,
         url: payload.url,
-        status: response.status,
+        status: e.status,
+        reason: e.message,
       });
       // Transient: DS only retries the callback on HTTP 429/5xx, so answer 503
       // instead of 200 + error 1 (which makes DS store a "forgotten" copy).
       res.status(503).json({ error: 1 });
       return;
     }
-
-    // Convert web ReadableStream to Node Readable
-    const nodeStream = Readable.fromWeb(response.body as any);
-
-    // Buffer the content to get size
-    const chunks: Buffer[] = [];
-    for await (const chunk of nodeStream) {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    }
-    const buffer = Buffer.concat(chunks);
 
     const outcome = await applyDocumentSave(file, buffer, payload);
     if (!outcome.ok) {
